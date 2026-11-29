@@ -9,6 +9,7 @@ from riskengine.db.corporate_actions import (
 
 import pandas as pd
 
+from riskengine.db.legacy_writes import require_legacy_write
 from riskengine.db.prices import get_latest_prices
 from riskengine.db.transactions import (
     get_positions,
@@ -70,6 +71,7 @@ def normalise_currency(currency):
 
 
 def add_portfolio(connection, name, currency):
+    require_legacy_write(connection)
     cursor = connection.execute(
         """
         INSERT INTO portfolios (

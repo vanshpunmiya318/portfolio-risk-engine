@@ -1,4 +1,3 @@
-
 import json
 import urllib.parse
 import urllib.request
@@ -8,8 +7,8 @@ import truststore
 
 from datetime import datetime, timezone
 
-from riskengine.db.connection import get_connection
 from riskengine.db.instruments import get_or_create_instrument
+from riskengine.db.legacy_writes import check_legacy_target, legacy_write_connection
 from riskengine.db.prices import add_prices_from_dataframe
 
 
@@ -248,6 +247,7 @@ def ingest_tiingo_prices(
     token,
     sector=None,
 ):
+    check_legacy_target(db_path)
     data = fetch_tiingo_prices(
         ticker, start_date, end_date, token
     )
@@ -287,7 +287,7 @@ def ingest_tiingo_prices(
 
     splits = extract_split_actions(data)
 
-    with get_connection(db_path) as connection:
+    with legacy_write_connection(db_path) as connection:
         with connection:
             instrument_id = get_or_create_instrument(
                 connection,

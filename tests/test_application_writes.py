@@ -14,7 +14,7 @@ from riskengine.api import main
 from riskengine.db import application_writes as writes
 from riskengine.db.application_transactions import TransactionError, TransactionExecutor
 from riskengine.db.connection import get_read_only_connection
-from riskengine.db.lifecycle import adopt_database, create_database
+from managed_fixtures import adopt_v1 as adopt_database, create_v1 as create_database
 from riskengine.db.schema.loader import create_schema
 
 
@@ -193,7 +193,7 @@ sys.stdin.buffer.read(1)
 
 
 @pytest.mark.parametrize("mode", ["delete", "wal"])
-def test_live_journal_or_wal_remains_usable(managed, mode):
+def test_live_rollback_journal_defers_writes_and_wal_remains_usable(managed, mode):
     with closing(sqlite3.connect(managed, isolation_level=None)) as writer:
         assert writer.execute(f"PRAGMA journal_mode={mode}").fetchone() == (mode,)
         writer.execute("INSERT INTO portfolios VALUES (1, 'Committed', 'USD')")
@@ -201,10 +201,18 @@ def test_live_journal_or_wal_remains_usable(managed, mode):
         writer.execute("INSERT INTO portfolios VALUES (2, 'Uncommitted', 'USD')")
         sidecars = ("-wal", "-shm") if mode == "wal" else ("-journal",)
         assert all(managed.with_name(managed.name + suffix).is_file() for suffix in sidecars)
-        with authorize(managed, managed.parent).connect() as connection:
+        boundary = authorize(managed, managed.parent)
+        if mode == "delete":
+            journal = managed.with_name(managed.name + "-journal")
+            before = managed.read_bytes(), journal.read_bytes()
+            denied(boundary, "lock_contention")
+            assert (managed.read_bytes(), journal.read_bytes()) == before
+            writer.execute("ROLLBACK")
+        with boundary.connect() as connection:
             assert connection.execute("PRAGMA journal_mode").fetchone() == (mode,)
             assert connection.execute("SELECT id FROM portfolios").fetchall() == [(1,)]
-            writer.execute("ROLLBACK")
+            if mode == "wal":
+                writer.execute("ROLLBACK")
             connection.execute("INSERT INTO portfolios VALUES (3, 'After rollback', 'USD')")
     with closing(get_read_only_connection(managed)) as connection:
         assert connection.execute("PRAGMA journal_mode").fetchone() == (mode,)
@@ -319,7 +327,7 @@ def test_connection_failure_closes_handles(managed, monkeypatch, failure):
             return super().execute(sql, *args)
 
     def connect(database, **kwargs):
-        if database == ":memory:":
+        if database not in (managed.as_uri() + "?mode=ro", managed.as_uri() + "?mode=rw"):
             return original_connect(database, **kwargs)
         if failure == "removed" and database.endswith("mode=rw"):
             managed.unlink()

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from riskengine.db.connection import get_connection
+from riskengine.db.legacy_writes import legacy_write_connection
 from riskengine.db.portfolios import add_portfolio
 from riskengine.db.transactions import add_cash_flow, add_transaction
 from riskengine.ingestion.tiingo_data import ingest_tiingo_prices
@@ -35,7 +35,7 @@ ETF_CONFIG = {
 def initialize_database(db_path):
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with get_connection(db_path) as connection:
+    with legacy_write_connection(db_path) as connection:
         for filename in (
             "instruments.sql",
             "prices.sql",
@@ -178,7 +178,7 @@ def main():
     initialize_database(DB_PATH)
     ingest_market_data(DB_PATH, token)
 
-    with get_connection(DB_PATH) as connection:
+    with legacy_write_connection(DB_PATH) as connection:
         with connection:
             portfolio_id, purchase_date, purchases = build_portfolio(
                 connection

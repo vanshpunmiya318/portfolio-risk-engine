@@ -1,6 +1,7 @@
 import pandas as pd
 
 from riskengine.db.instruments import normalise_ticker
+from riskengine.db.legacy_writes import require_legacy_write
 
 
 def add_price(
@@ -16,6 +17,7 @@ def add_price(
     source,
     fetched_at,
 ):
+    require_legacy_write(connection)
     primary = connection.execute(
         """
         SELECT primary_source

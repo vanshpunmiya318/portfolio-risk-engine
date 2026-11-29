@@ -11,7 +11,8 @@ from riskengine.api import main
 from riskengine.db.application_transactions import MutationRejected, TransactionError, TransactionExecutor
 from riskengine.db.application_writes import ApplicationWrites
 from riskengine.db.connection import get_read_only_connection
-from riskengine.db.lifecycle import create_database
+from riskengine.db.lifecycle import create_database as create_v2
+from managed_fixtures import create_v1 as create_database
 
 
 INSERT = "INSERT INTO portfolios VALUES (?, ?, 'USD')"
@@ -37,6 +38,27 @@ def query(path, sql="SELECT id, name FROM portfolios ORDER BY id"):
 def assert_failure(failure, reason, phase, outcome):
     error = failure.value
     assert (error.reason, error.phase, error.outcome) == (reason, phase, outcome)
+
+
+def test_v2_portfolio_grant_cannot_write_ledger_or_receipt_tables(tmp_path):
+    path = create_v2(tmp_path / "managed")
+    executor = executor_for(path)
+    with closing(get_read_only_connection(path)) as connection:
+        info = path.stat()
+        identity = (info.st_dev, info.st_ino)
+        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+    for sql in (
+        "INSERT INTO portfolios VALUES (1, 'Unapproved', 'USD')",
+        "DELETE FROM portfolios",
+        "UPDATE portfolios SET currency = 'EUR'",
+        "UPDATE database_metadata SET active_write_epoch = zeroblob(16)",
+        "DELETE FROM operation_receipts",
+        "DELETE FROM cash_flows",
+    ):
+        with pytest.raises(TransactionError) as failure:
+            executor.run_portfolio(lambda tx: tx.execute(sql), expected_identity=identity)
+        assert_failure(failure, "forbidden_sql", "operation", "rolled_back")
+    assert query(path) == []
 
 
 def test_committed_result_and_scope_lifetime(managed):
@@ -158,7 +180,7 @@ def test_statement_interruption_poison_survives_callback_handling(
             return super().execute(sql, parameters)
 
     def connect(database, **kwargs):
-        if str(database).endswith("?mode=rw"):
+        if str(database) == managed.as_uri() + "?mode=rw":
             connection = real_connect(database, factory=Connection, **kwargs)
             handles.append(connection)
             return connection
@@ -211,7 +233,7 @@ def test_interruption_after_real_commit_keeps_unknown_outcome(managed, monkeypat
             return cursor
 
     def connect(database, **kwargs):
-        if str(database).endswith("?mode=rw"):
+        if str(database) == managed.as_uri() + "?mode=rw":
             return real_connect(database, factory=Connection, **kwargs)
         return real_connect(database, **kwargs)
 
@@ -370,7 +392,7 @@ def test_injected_failures_preserve_primary_and_outcome(managed, monkeypatch, fa
                 raise sqlite3.OperationalError("injected close")
 
     def connect(database, **kwargs):
-        if str(database).endswith("?mode=rw"):
+        if str(database) == managed.as_uri() + "?mode=rw":
             return real_connect(database, factory=Connection, **kwargs)
         return real_connect(database, **kwargs)
 

@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import argparse
 import math
-import shutil
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-import pandas as pd
+from riskengine.db.legacy_writes import legacy_write_connection
+from riskengine.db.lifecycle import _publish
 
 TICKERS = ("SPY", "QQQ", "IWM", "GLD", "TLT", "XLE")
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,16 +22,16 @@ DEFAULT_DB = ROOT / "data" / "historical_portfolio.db"
 
 
 def update(db_path: Path, dry_run: bool = False) -> None:
-    try:
-        import yfinance as yf
-    except ImportError as exc:
-        raise SystemExit("Missing dependency: run python -m pip install yfinance") from exc
-
     if not db_path.is_file():
         raise SystemExit(f"Database not found: {db_path}")
 
-    conn = sqlite3.connect(str(db_path))
-    try:
+    with legacy_write_connection(db_path) as conn:
+        try:
+            import yfinance as yf
+        except ImportError as exc:
+            raise SystemExit("Missing dependency: run python -m pip install yfinance") from exc
+        import pandas as pd
+
         instruments = dict(conn.execute("SELECT ticker, id FROM instruments").fetchall())
         missing = set(TICKERS) - set(instruments)
         if missing:
@@ -95,11 +96,14 @@ def update(db_path: Path, dry_run: bool = False) -> None:
 
         # Back up only after all downloads and validation have succeeded.
         backup = db_path.with_name(f"{db_path.stem}_backup_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.db")
-        backup_conn = sqlite3.connect(str(backup))
-        try:
-            conn.backup(backup_conn)
-        finally:
-            backup_conn.close()
+        with TemporaryDirectory(prefix=".price-backup-", dir=db_path.parent) as staging:
+            image = Path(staging) / "snapshot.db"
+            backup_conn = sqlite3.connect(image)
+            try:
+                conn.backup(backup_conn)
+            finally:
+                backup_conn.close()
+            _publish(image, backup)
         print(f"Backup created: {backup}")
 
         inserted = 0
@@ -122,8 +126,6 @@ def update(db_path: Path, dry_run: bool = False) -> None:
         for ticker in TICKERS:
             date = conn.execute("SELECT MAX(date) FROM prices WHERE instrument_id=?", (instruments[ticker],)).fetchone()[0]
             print(f"  {ticker}: {date}")
-    finally:
-        conn.close()
 
 
 if __name__ == "__main__":
@@ -131,4 +133,9 @@ if __name__ == "__main__":
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument("--dry-run", action="store_true", help="Download and validate without writing")
     args = parser.parse_args()
-    update(args.db.resolve(), dry_run=args.dry_run)
+    try:
+        update(args.db.resolve(), dry_run=args.dry_run)
+    except FileExistsError:
+        raise SystemExit("Price backup destination already exists. No prices were written.") from None
+    except PermissionError as error:
+        raise SystemExit(str(error)) from None

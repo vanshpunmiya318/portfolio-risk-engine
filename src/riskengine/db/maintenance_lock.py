@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
 
-from riskengine.db.application_writes import ApplicationWrites, _closing
+from riskengine.db.application_writes import ApplicationWriteError, ApplicationWrites, _closing
 from riskengine.db.lifecycle import (
     DATABASE_NAME, DatabaseLifecycleError, _database_files, _provisioning_file, managed_database_path,
 )
@@ -48,10 +48,16 @@ def database_ownership(
 
 @contextmanager
 def _location_ownership(
-    database: Path, *, exclusive: bool = False, allow_pending: bool = False,
+    database: Path, *, exclusive: bool = False, allow_pending: bool = False, writer: bool = False,
 ) -> Iterator[None]:
     """Coordinate by database location regardless of the reader's installation."""
-    if database.parent.resolve(strict=True) != database.parent:
+    try:
+        parent = database.parent.resolve(strict=True)
+    except FileNotFoundError as error:
+        if writer:
+            raise ApplicationWriteError("missing_target") from error
+        raise
+    if parent != database.parent:
         raise MaintenanceError("Database ownership requires a canonical directory.")
     lock = database.with_name(".portfolio-access.lock")
     if not exists(lock):
@@ -65,7 +71,12 @@ def _location_ownership(
         if ApplicationWrites._identity(lock) != identity:
             raise MaintenanceError("Database ownership file changed while opening.")
         try:
-            owner.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN")
+            if writer:
+                # Reserve the writer slot without modifying the ownership DB.
+                # Shared application readers and online backups may coexist.
+                owner.execute("BEGIN IMMEDIATE")
+            else:
+                owner.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN")
             # BEGIN alone takes no shared reservation. Reading the schema does.
             if owner.execute("PRAGMA application_id").fetchone() != (LOCK_APPLICATION_ID,):
                 raise MaintenanceError("Unrecognized ownership database. Keep it in place and inspect it offline.")
@@ -73,6 +84,8 @@ def _location_ownership(
                 raise MaintenanceError("Unsupported ownership journal mode. Keep the ownership database in place.")
         except sqlite3.Error as error:
             if getattr(error, "sqlite_errorcode", 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                if writer:
+                    raise ApplicationWriteError("lock_contention") from error
                 raise MaintenanceError("Managed database is in use. Stop the application and other maintenance commands before retrying offline work.") from error
             raise
         if not allow_pending and exists(pending_path(database)):
@@ -81,12 +94,12 @@ def _location_ownership(
 
 
 @contextmanager
-def application_database_ownership(database: Path) -> Iterator[None]:
-    """Hold shared ownership for supported API access to a managed location."""
+def application_database_ownership(database: Path, *, writer: bool = False) -> Iterator[None]:
+    """Hold shared ownership or reserve the cooperating writer slot."""
     if database == database.with_name(DATABASE_NAME):
         # The API has already resolved the selected path. A checkout's write
         # restrictions do not exempt its readers from taking this lock.
-        with _location_ownership(database):
+        with _location_ownership(database, writer=writer):
             yield
     else:
         yield

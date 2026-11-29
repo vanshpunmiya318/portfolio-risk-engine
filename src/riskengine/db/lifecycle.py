@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import sqlite3
@@ -11,12 +12,16 @@ import sys
 import tempfile
 from time import monotonic
 from typing import TextIO
+from uuid import uuid4
 
 from riskengine.db.connection import get_connection
-from riskengine.db.schema.loader import create_schema, schema_sql
+from riskengine.db.schema.loader import create_schema, schema_sql, v2_schema_statements
 
 
 SCHEMA_VERSION = 1
+RECEIPT_SCHEMA_VERSION = 2
+DEFAULT_MANAGED_SCHEMA_VERSION = RECEIPT_SCHEMA_VERSION
+SUPPORTED_SCHEMA_VERSIONS = (0, SCHEMA_VERSION, RECEIPT_SCHEMA_VERSION)
 DATABASE_NAME = "portfolio.db"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 SIDECARS = ("-journal", "-wal", "-shm")
@@ -69,9 +74,17 @@ def _schema_objects(connection: sqlite3.Connection) -> list[tuple]:
     ).fetchall()
 
 
+def schema_version(connection: sqlite3.Connection) -> int:
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version not in SUPPORTED_SCHEMA_VERSIONS:
+        raise DatabaseLifecycleError(f"Unsupported schema version {version}.")
+    return version
+
+
 def validate_structure(connection: sqlite3.Connection) -> None:
+    version = schema_version(connection)
     with closing(sqlite3.connect(":memory:")) as reference:
-        reference.executescript(schema_sql())
+        reference.executescript(schema_sql(version))
         expected = _schema_objects(reference)
     actual = _schema_objects(connection)
     if actual != expected:
@@ -84,16 +97,75 @@ def validate_structure(connection: sqlite3.Connection) -> None:
         raise DatabaseLifecycleError("Incompatible database schema: " + ", ".join(differences))
 
 
+@dataclass(frozen=True)
+class DatabaseMetadata:
+    database_id: bytes
+    active_write_epoch: bytes
+
+    def __post_init__(self) -> None:
+        tokens = (self.database_id, self.active_write_epoch)
+        if not all(type(token) is bytes and len(token) == 16 and any(token) for token in tokens):
+            raise DatabaseLifecycleError("Invalid database identity or write epoch.")
+        if self.database_id == self.active_write_epoch:
+            raise DatabaseLifecycleError("Database identity and write epoch must be distinct.")
+
+    @classmethod
+    def generate(cls) -> "DatabaseMetadata":
+        return cls(uuid4().bytes, uuid4().bytes)
+
+    def next_epoch(self) -> "DatabaseMetadata":
+        """Generate metadata for a replacement history without changing its identity."""
+        epoch = uuid4().bytes
+        while epoch in (self.database_id, self.active_write_epoch):
+            epoch = uuid4().bytes
+        return DatabaseMetadata(self.database_id, epoch)
+
+
+def read_database_metadata(connection: sqlite3.Connection) -> DatabaseMetadata:
+    rows = connection.execute(
+        "SELECT singleton, database_id, active_write_epoch FROM database_metadata"
+    ).fetchall()
+    if len(rows) != 1 or rows[0][0] != 1:
+        raise DatabaseLifecycleError("Expected exactly one database metadata row.")
+    return DatabaseMetadata(*rows[0][1:])
+
+
 def _validate(connection: sqlite3.Connection) -> int:
-    version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (0, SCHEMA_VERSION):
-        raise DatabaseLifecycleError(f"Unsupported schema version {version}. Use a compatible V1 database.")
+    version = schema_version(connection)
     validate_structure(connection)
+    if version == RECEIPT_SCHEMA_VERSION:
+        read_database_metadata(connection)
     if connection.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",):
         raise DatabaseLifecycleError("SQLite integrity check failed. Use a verified backup.")
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise DatabaseLifecycleError("Database has foreign-key violations. Use a verified backup.")
     return version
+
+
+def _prepare_v2_staged_image(connection: sqlite3.Connection) -> DatabaseMetadata:
+    """Install v2 metadata on a caller-owned, unpublished v0/v1 staging image."""
+    if connection.in_transaction:
+        raise DatabaseLifecycleError("Staged image preparation requires an idle connection.")
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        if schema_version(connection) not in (0, SCHEMA_VERSION):
+            raise DatabaseLifecycleError("Staged upgrade requires a schema version 0 or 1 database.")
+        _validate(connection)
+        for statement in v2_schema_statements():
+            connection.execute(statement)
+        metadata = DatabaseMetadata.generate()
+        connection.execute(
+            "INSERT INTO database_metadata VALUES (1, ?, ?)",
+            (metadata.database_id, metadata.active_write_epoch),
+        )
+        connection.execute(f"PRAGMA user_version = {RECEIPT_SCHEMA_VERSION}")
+        _validate(connection)
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    return metadata
 
 
 def _source_identity(path: Path) -> tuple[int, int]:
@@ -128,7 +200,7 @@ def _read_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
 
 
 def inspect_database(path: Path) -> int:
-    """Return the version of a structurally compatible database, including V1 version zero."""
+    """Inspect a supported schema without enabling it for production writes."""
     with _read_snapshot(Path(path)) as connection:
         return _validate(connection)
 
@@ -190,10 +262,20 @@ def _finalize_database(path: Path) -> None:
         # a standalone file with no dependency on temporary SQLite sidecars.
         if connection.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
             raise DatabaseLifecycleError("Could not finalize the database as a standalone file.")
+        if schema_version(connection) != RECEIPT_SCHEMA_VERSION:
+            _prepare_v2_staged_image(connection)
+            return
         with connection:
-            connection.execute("BEGIN")
+            connection.execute("BEGIN IMMEDIATE")
             _validate(connection)
-            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            original = read_database_metadata(connection)
+            fresh = DatabaseMetadata.generate()
+            while (fresh.database_id == original.database_id or fresh.active_write_epoch == original.active_write_epoch
+                   or connection.execute("SELECT 1 FROM operation_receipts WHERE write_epoch = ?", (fresh.active_write_epoch,)).fetchone()):
+                fresh = DatabaseMetadata.generate()
+            connection.execute("UPDATE database_metadata SET database_id = ?, active_write_epoch = ? WHERE singleton = 1",
+                               (fresh.database_id, fresh.active_write_epoch))
+            _validate(connection)
 
 
 def create_database(data_root: Path | None = None) -> Path:
@@ -259,7 +341,7 @@ def main() -> int:
                 create_database(args.data_root) if args.command == "create"
                 else adopt_database(args.database, args.data_root)
             )
-            _print_cli(f"Managed database (schema version {SCHEMA_VERSION}): {path}", sys.stdout)
+            _print_cli(f"Managed database (schema version {DEFAULT_MANAGED_SCHEMA_VERSION}): {path}", sys.stdout)
             _print_cli("Set RISKENGINE_DB to this path and clear RISKENGINE_DEMO before starting the application.", sys.stdout)
     except (DatabaseLifecycleError, OSError, RuntimeError, sqlite3.Error) as error:
         _print_cli(f"Database setup failed: {error}", sys.stderr)

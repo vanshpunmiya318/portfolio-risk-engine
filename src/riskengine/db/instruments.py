@@ -1,3 +1,6 @@
+from riskengine.db.legacy_writes import require_legacy_write
+
+
 def normalise_ticker(ticker):
     return ticker.strip().upper()
 
@@ -10,6 +13,7 @@ def add_instrument(
     currency,
     sector=None,
 ):
+    require_legacy_write(connection)
     cursor = connection.execute(
         """
         INSERT INTO instruments (

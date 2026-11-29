@@ -14,6 +14,8 @@ from riskengine.db.application_writes import ApplicationWriteError, ApplicationW
 Outcome = Literal["not_started", "rolled_back", "unknown", "committed"]
 Result = TypeVar("Result")
 _active = ContextVar("application_transaction_active", default=False)
+INSERT_PORTFOLIO = "INSERT INTO portfolios(name, currency) VALUES (?, ?) RETURNING id, name, currency"
+RENAME_PORTFOLIO = "UPDATE portfolios SET name = ? WHERE id = ? RETURNING id, name, currency"
 _data_actions = {
     sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_INSERT,
     sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_RECURSIVE,
@@ -42,19 +44,48 @@ class TransactionError(RuntimeError):
 class Transaction:
     """SQL execution and eagerly fetched rows on the calling thread."""
 
-    def __init__(self, connection: sqlite3.Connection):
+    def __init__(self, connection: sqlite3.Connection, *, portfolio_only: bool = False):
         self._connection: sqlite3.Connection | None = connection
         self._owner = get_ident()
         self._failure: BaseException | None = None
         self._denied_sql = False
+        self._insert_table: str | None = None
+        self._portfolio_only = portfolio_only
+        self._portfolio_statement = False
 
     def _authorize_sql(self, action, arg1, arg2, database, trigger):
+        if self._portfolio_only and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+            if (not self._portfolio_statement or database != "main" or trigger is not None or arg1 != "portfolios"
+                    or not (action == sqlite3.SQLITE_INSERT or (action == sqlite3.SQLITE_UPDATE and arg2 == "name"))):
+                self._denied_sql = True
+                return sqlite3.SQLITE_DENY
+        if self._insert_table is not None and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+            if action != sqlite3.SQLITE_INSERT or arg1 != self._insert_table or database != "main" or trigger is not None:
+                self._denied_sql = True
+                return sqlite3.SQLITE_DENY
         if action in _data_actions or (
             action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() != "load_extension"
         ):
             return sqlite3.SQLITE_OK
         self._denied_sql = True
         return sqlite3.SQLITE_DENY
+
+    def _insert_receipted_effect(self, table: str, sql: str, parameters: Sequence) -> int:
+        connection = self._connection
+        if connection is None or get_ident() != self._owner:
+            raise TransactionError("invalid_scope", "operation", "not_started")
+        before = connection.total_changes
+        self._insert_table = table
+        try:
+            rows = self.execute(sql, parameters)
+        finally:
+            self._insert_table = None
+        if (
+            connection.total_changes != before + 1 or len(rows) != 1 or len(rows[0]) != 1
+            or type(rows[0][0]) is not int or not 0 < rows[0][0] <= 2**63 - 1
+        ):
+            raise TransactionError("invalid_effect", "operation", "rolled_back")
+        return rows[0][0]
 
     def execute(
         self, sql: str, parameters: Sequence | Mapping = (),
@@ -69,8 +100,12 @@ class Transaction:
             # SQLite can roll the transaction back itself (e.g. OR ROLLBACK).
             if not connection.in_transaction:
                 raise TransactionError("transaction_ended", "operation", "rolled_back")
-            with closing(connection.execute(sql, parameters)) as cursor:
-                return tuple(cursor.fetchall())
+            self._portfolio_statement = sql in (INSERT_PORTFOLIO, RENAME_PORTFOLIO)
+            try:
+                with closing(connection.execute(sql, parameters)) as cursor:
+                    return tuple(cursor.fetchall())
+            finally:
+                self._portfolio_statement = False
         except BaseException as error:
             self._failure = error
             raise
@@ -108,13 +143,13 @@ def _failure_reason(error: BaseException, phase: str, denied_sql: bool) -> str:
     return f"{phase}_failure"
 
 
-def _run(connection: sqlite3.Connection, operation: Callable[[Transaction], Result]) -> Result:
+def _run(connection: sqlite3.Connection, operation: Callable[[Transaction], Result], *, portfolio_only: bool = False) -> Result:
     phase = "begin"
     scope = None
     try:
         connection.execute("BEGIN IMMEDIATE")
         phase = "operation"
-        scope = Transaction(connection)
+        scope = Transaction(connection, portfolio_only=portfolio_only)
         connection.set_authorizer(scope._authorize_sql)
         try:
             result = operation(scope)
@@ -177,8 +212,22 @@ class TransactionExecutor:
     def probe(self, identity: tuple[int, int]) -> None:
         self._writes.probe(identity)
 
+    def probe_portfolios(self, identity: tuple[int, int]) -> None:
+        self._writes._probe_portfolios(identity)
+
+    def run_portfolio(self, operation: Callable[[Transaction], Result], *, expected_identity: tuple[int, int]) -> Result:
+        return self._run_granted(operation, lambda: self._writes._connect_portfolios(expected_identity), portfolio_only=True)
+
     def run(self, operation: Callable[[Transaction], Result], *,
             expected_identity: tuple[int, int] | None = None) -> Result:
+        def acquire():
+            if expected_identity is None:
+                return self._writes.connect()
+            return self._writes.connect(expected_identity=expected_identity)
+
+        return self._run_granted(operation, acquire)
+
+    def _run_granted(self, operation: Callable[[Transaction], Result], acquire, *, portfolio_only: bool = False) -> Result:
         if _active.get():
             raise TransactionError("nested_execution", "operation", "not_started")
         if inspect.iscoroutinefunction(operation) or inspect.isasyncgenfunction(operation):
@@ -188,12 +237,10 @@ class TransactionExecutor:
         acquired = False
         try:
             try:
-                grant = (self._writes.connect() if expected_identity is None
-                         else self._writes.connect(expected_identity=expected_identity))
-                with grant as connection:
+                with acquire() as connection:
                     acquired = True
                     try:
-                        result = _run(connection, operation)
+                        result = _run(connection, operation, portfolio_only=portfolio_only)
                     except BaseException as error:
                         # Close outside exception propagation so close cannot mask this error.
                         primary = error
@@ -211,7 +258,7 @@ class TransactionExecutor:
                     raise TransactionError("cleanup_failure", "cleanup", "committed") from error
                 elif isinstance(error, ApplicationWriteError):
                     reason = error.reason
-                    if reason not in ("connection_failure", "recovery_required"):
+                    if reason not in ("connection_failure", "lock_contention", "recovery_required"):
                         reason = "authorization_denied"
                     failure = TransactionError(reason, "acquire", "not_started")
                     cleanup = getattr(error, "cleanup_error", None) or getattr(error.__cause__, "cleanup_error", None)

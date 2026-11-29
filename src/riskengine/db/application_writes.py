@@ -8,10 +8,12 @@ import sqlite3
 import stat
 
 from riskengine.db.lifecycle import (
+    RECEIPT_SCHEMA_VERSION,
     SCHEMA_VERSION,
     DatabaseLifecycleError,
     _database_files,
     _source_identity,
+    _validate,
     managed_database_path,
     validate_structure,
 )
@@ -52,6 +54,18 @@ class ApplicationWriteError(RuntimeError):
         if reason == "recovery_required":
             message += " SQLite requires rollback journal recovery before the database can be validated."
         super().__init__(message)
+
+
+def require_no_rollback_sidecar(database: Path) -> None:
+    """Refuse a rollback journal that the read-only probe could not classify as hot."""
+    journal = database.with_name(database.name + "-journal")
+    try:
+        journal.lstat()
+    except FileNotFoundError:
+        return
+    # During process exit, SQLite can release the ownership and data locks
+    # separately. A live journal can become hot after the read-only probe.
+    raise ApplicationWriteError("lock_contention")
 
 
 @dataclass(frozen=True, init=False)
@@ -128,11 +142,18 @@ class ApplicationWrites:
 
     def probe(self, expected_identity: tuple[int, int] | None = None) -> tuple[Path, tuple[int, int]]:
         """Check write prerequisites without opening a writable SQLite connection."""
+        return self._probe(expected_identity, self._validate)
+
+    def _target(self) -> Path:
         path = self.managed
         if self.denial_reason or path is None:
             raise ApplicationWriteError(self.denial_reason or "ineligible_target")
         if self.selected != path:
             raise ApplicationWriteError("ineligible_target")
+        return path
+
+    def _probe(self, expected_identity, validate):
+        path = self._target()
         try:
             identity = self._identity(path)
             if expected_identity is not None and identity != expected_identity:
@@ -146,7 +167,7 @@ class ApplicationWrites:
                 )) as probe:
                     if self._identity(path) != identity:
                         raise ApplicationWriteError("file_identity")
-                    self._validate(probe)
+                    validate(probe)
             except sqlite3.Error as error:
                 if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK:
                     raise ApplicationWriteError("recovery_required") from error
@@ -160,21 +181,50 @@ class ApplicationWrites:
             raise ApplicationWriteError("connection_failure") from error
         return path, identity
 
+    def connect(self, *, expected_identity: tuple[int, int] | None = None):
+        return self._connect(expected_identity, self._validate)
+
+    def _connect_receipts(self, identity=None):
+        """Private grant for the receipt engine. Reauthorize each effect statement."""
+        return self._connect(identity, _validate_receipt_database, cached_statements=0)
+
+    def _probe_portfolios(self, identity):
+        return self._probe(identity, self._validate_portfolios)
+
+    def _connect_portfolios(self, identity):
+        return self._connect(identity, self._validate_portfolios, cached_statements=0)
+
+    def _validate_portfolios(self, connection):
+        if connection.execute("PRAGMA user_version").fetchone() == (RECEIPT_SCHEMA_VERSION,):
+            _validate_receipt_database(connection)
+        else:
+            self._validate(connection)
+
     @contextmanager
-    def connect(self, *, expected_identity: tuple[int, int] | None = None) -> Iterator[sqlite3.Connection]:
-        path, identity = self.probe(expected_identity)
+    def _connect(self, expected_identity, validate, **options) -> Iterator[sqlite3.Connection]:
+        from riskengine.db.maintenance_lock import application_database_ownership
+
+        # Serialize cooperating writers before probing for hot journals. Keep
+        # the reservation until the data connection has committed or closed.
+        with application_database_ownership(self._target(), writer=True):
+            yield from self._open_connection(expected_identity, validate, **options)
+
+    def _open_connection(self, expected_identity, validate, **options) -> Iterator[sqlite3.Connection]:
+        path, identity = self._probe(expected_identity, validate)
         connection = None
         try:
             try:
+                require_no_rollback_sidecar(path)
                 connection = sqlite3.connect(
-                    path.as_uri() + "?mode=rw", uri=True, timeout=BUSY_TIMEOUT_SECONDS, **_TRANSACTION_OPTIONS,
+                    path.as_uri() + "?mode=rw", uri=True, timeout=BUSY_TIMEOUT_SECONDS,
+                    **_TRANSACTION_OPTIONS, **options,
                 )
                 if self._identity(path) != identity:
                     raise ApplicationWriteError("file_identity")
                 connection.execute("PRAGMA foreign_keys = ON")
                 if connection.execute("PRAGMA foreign_keys").fetchone() != (1,):
                     raise ApplicationWriteError("connection_failure")
-                self._validate(connection)
+                validate(connection)
             except (sqlite3.Error, OSError) as error:
                 raise ApplicationWriteError("connection_failure") from error
             yield connection
@@ -185,3 +235,12 @@ class ApplicationWrites:
         else:
             if connection is not None:
                 connection.close()
+
+
+def _validate_receipt_database(connection: sqlite3.Connection) -> None:
+    if connection.execute("PRAGMA user_version").fetchone() != (RECEIPT_SCHEMA_VERSION,):
+        raise ApplicationWriteError("schema_version")
+    try:
+        _validate(connection)
+    except DatabaseLifecycleError as error:
+        raise ApplicationWriteError("incompatible_schema") from error

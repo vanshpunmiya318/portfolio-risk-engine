@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from riskengine.db.connection import get_connection
+from riskengine.db.legacy_writes import legacy_write_connection
 from riskengine.db.schema.loader import create_schema
 from riskengine.db.portfolios import add_portfolio
 from riskengine.db.transactions import (
@@ -105,10 +105,12 @@ def build():
 
     # Create schema and insert the demo data.
     # Remove an incomplete file only if this run created it.
+    with DB_PATH.open("xb"):
+        pass
     try:
         create_schema(DB_PATH)
 
-        with get_connection(DB_PATH) as connection:
+        with legacy_write_connection(DB_PATH) as connection:
             with connection:
                 for instrument_id, (ticker, asset) in enumerate(ASSETS.items(), start=1):
                     name, asset_type, _, _, _, _ = asset

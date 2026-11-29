@@ -41,6 +41,12 @@ On Windows PowerShell with script execution restricted, use `npm.cmd` instead of
 
 The build runs strict TypeScript checking before bundling. Commit the lockfile; dependencies and build output are ignored.
 
+New managed databases use schema v2. Existing managed v1 and v2 databases both support
+portfolio creation and renaming when protected write access is enabled. Version 2 adds
+internal durable execution support. The frontend has no durable financial entry or receipt
+workflow. For a protected browser walkthrough on disposable databases, follow the
+[Windows verification procedure](../README.md#verify-managed-v2-on-windows).
+
 `dev.cmd` checks both ports before starting, uses strict ports, and refuses a second runner. If either child fails, it stops the other. Normal shutdown requests graceful Uvicorn/Vite closure, with an owned-process-tree termination fallback after five seconds. It never terminates an unrelated server or silently switches ports.
 
 If another application uses the defaults, either stop that application yourself or explicitly configure different ports in CMD:

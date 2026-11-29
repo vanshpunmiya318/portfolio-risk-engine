@@ -1,9 +1,9 @@
 """Opt-in legacy transaction submission; bundled datasets are always protected."""
 import os
-from contextlib import closing
 from pathlib import Path
+import sqlite3
 
-from riskengine.db.connection import get_connection
+from riskengine.db.legacy_writes import check_legacy_target, legacy_write_connection
 from riskengine.db.transactions import (
     add_transaction, get_positions, get_cash_balance,
     validate_transactions, validate_cash_balances,
@@ -28,7 +28,8 @@ def transaction_writes_allowed(database, demo_mode, *, environ=None):
             protected = (ROOT / "data" / name).resolve()
             if target == protected or (protected.exists() and target.samefile(protected)):
                 return False
-    except (OSError, RuntimeError, ValueError):
+        check_legacy_target(target)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
         return False
     return True
 
@@ -39,7 +40,7 @@ def record_streamlit_transaction(database, demo_mode, portfolio_id, instrument_i
     if not transaction_writes_allowed(database, demo_mode):
         raise PermissionError("Transaction writes are disabled for this database.")
     trade_value = quantity * price
-    with closing(get_connection(database)) as connection:
+    with legacy_write_connection(database) as connection:
         price_exists = connection.execute(
             """
             SELECT 1 FROM prices

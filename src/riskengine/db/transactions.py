@@ -2,6 +2,8 @@ import math
 
 import pandas as pd
 
+from riskengine.db.legacy_writes import require_legacy_write
+
 
 def add_transaction(
     connection,
@@ -14,6 +16,7 @@ def add_transaction(
     currency,
     source,
 ):
+    require_legacy_write(connection)
     transaction_type = transaction_type.strip().upper()
     currency = currency.strip().upper()
 
@@ -483,6 +486,7 @@ def add_cash_flow(
     currency,
     source,
 ):
+    require_legacy_write(connection)
     flow_type = flow_type.strip().upper()
     currency = currency.strip().upper()
 

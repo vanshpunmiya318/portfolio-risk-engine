@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from riskengine.db import streamlit_transactions as service
+from riskengine.db import legacy_writes, streamlit_transactions as service
 from riskengine.db.schema.loader import create_schema
 from riskengine.db.transactions import add_cash_flow, add_transaction
 
@@ -50,7 +50,7 @@ def test_blocked_submissions_never_open_database_or_change_contents(user_db, mon
     before = user_db.read_bytes()
     def forbidden(*args, **kwargs):
         pytest.fail('Blocked submission opened a connection')
-    monkeypatch.setattr(service, 'get_connection', forbidden)
+    monkeypatch.setattr(legacy_writes, 'get_connection', forbidden)
     with pytest.raises(PermissionError):
         submit(user_db, demo_mode=mode == 'demo')
     assert user_db.read_bytes() == before

@@ -6,8 +6,11 @@ from threading import Event
 
 import pytest
 
+from managed_fixtures import create_v1
+
 from riskengine.api import main
 from riskengine.api.mutation_tickets import MutationTickets
+from riskengine.db import maintenance
 from riskengine.db.application_transactions import TransactionError, TransactionExecutor
 from riskengine.db.connection import get_connection
 from riskengine.db.lifecycle import create_database
@@ -18,10 +21,10 @@ DIRECTORY = "/api/portfolios"
 OPERATIONS = DIRECTORY + "/mutations"
 
 
-@pytest.fixture
-def managed(tmp_path, monkeypatch):
+@pytest.fixture(params=[create_v1, create_database], ids=["v1", "v2"])
+def managed(tmp_path, monkeypatch, request):
     root = tmp_path / "managed"
-    path = create_database(root)
+    path = request.param(root)
     monkeypatch.setenv("RISKENGINE_DB", str(path))
     monkeypatch.setenv("RISKENGINE_WRITE_DATA_ROOT", str(root))
     monkeypatch.delenv("RISKENGINE_DEMO", raising=False)
@@ -47,6 +50,28 @@ def prepare(port, cookie, name="Example", target=None, currency="USD"):
     status, _, ticket = call(port, cookie, OPERATIONS, "POST", body)
     assert status == 201, ticket
     return ticket["ticket"]
+
+
+def test_portfolio_management_after_offline_migration(tmp_path, monkeypatch):
+    database = create_v1(tmp_path / "managed")
+    monkeypatch.setenv("RISKENGINE_DB", str(database))
+    monkeypatch.setenv("RISKENGINE_WRITE_DATA_ROOT", str(database.parent))
+    monkeypatch.delenv("RISKENGINE_DEMO", raising=False)
+    with serving(monkeypatch) as port:
+        cookie = issue_cookie(port)
+        ticket = prepare(port, cookie, "Before migration")
+        original = execute(port, cookie, ticket, "Before migration")[2]["portfolio"]
+    maintenance.migrate_database(database.parent)
+    with serving(monkeypatch) as port:
+        cookie = issue_cookie(port)
+        assert call(port, cookie)[2]["portfolios"] == [original]
+        portfolio_id = original["id"]
+        ticket = prepare(port, cookie, "After migration", target=portfolio_id)
+        assert execute(port, cookie, ticket, "After migration", target=portfolio_id)[2]["portfolio"] == (
+            original | {"name": "After migration"}
+        )
+        ticket = prepare(port, cookie, "Second")
+        assert execute(port, cookie, ticket, "Second")[2]["outcome"] == "committed"
 
 
 def execute(port, cookie, ticket, name="Example", target=None, currency="USD"):
@@ -186,7 +211,7 @@ def test_unknown_executor_outcome_is_terminal_and_sanitized(managed, monkeypatch
         attempts.append(1)
         raise TransactionError("commit_failure", "commit", "unknown") from RuntimeError("Private detail")
 
-    monkeypatch.setattr(TransactionExecutor, "run", fail)
+    monkeypatch.setattr(TransactionExecutor, "run_portfolio", fail)
     with serving(monkeypatch) as port:
         cookie = issue_cookie(port)
         ticket = prepare(port, cookie)

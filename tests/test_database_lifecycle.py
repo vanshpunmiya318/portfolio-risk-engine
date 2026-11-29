@@ -47,7 +47,7 @@ def test_default_path_is_lazy(tmp_path, monkeypatch):
 def test_create_empty_and_refuse_overwrite(tmp_path):
     root = tmp_path / "Portfolio café 資料"
     path = lifecycle.create_database(root)
-    assert lifecycle.inspect_database(path) == 1
+    assert lifecycle.inspect_database(path) == 2
     with closing(get_connection(path)) as connection:
         for table in ("portfolios", "instruments", "transactions", "cash_flows", "prices",
                       "corporate_actions", "corporate_action_coverage"):
@@ -79,7 +79,7 @@ def test_concurrent_publish_never_clobbers(tmp_path, monkeypatch):
             except lifecycle.DatabaseLifecycleError as error:
                 assert "Another operation" in str(error)
     assert outcomes == [tmp_path / "portfolio.db"]
-    assert lifecycle.inspect_database(outcomes[0]) == 1
+    assert lifecycle.inspect_database(outcomes[0]) == 2
     assert_no_artifacts(tmp_path)
 
 
@@ -94,7 +94,7 @@ def test_create_failure_cleanup_and_retry(tmp_path, monkeypatch, step):
         with pytest.raises(PermissionError, match="injected failure"):
             lifecycle.create_database(tmp_path)
     assert list(tmp_path.iterdir()) == []
-    assert lifecycle.inspect_database(lifecycle.create_database(tmp_path)) == 1
+    assert lifecycle.inspect_database(lifecycle.create_database(tmp_path)) == 2
 
 
 def test_schema_loader_rolls_back_incomplete_ddl(tmp_path, monkeypatch):
@@ -122,7 +122,7 @@ def test_adopt_includes_committed_wal_and_excludes_uncommitted_rows(source, tmp_
         destination = lifecycle.adopt_database(source, tmp_path / "managed")
         assert (source.read_bytes(), wal.read_bytes()) == source_before
         assert lifecycle.inspect_database(source) == 0
-        assert lifecycle.inspect_database(destination) == 1
+        assert lifecycle.inspect_database(destination) == 2
         with closing(get_connection(destination, read_only=True)) as copy:
             assert copy.execute("PRAGMA journal_mode").fetchone() == ("delete",)
             assert copy.execute("SELECT * FROM portfolios").fetchall() == [(77, "User account", "EUR")]
@@ -218,8 +218,8 @@ def test_unicode_cli_with_redirected_output(source, tmp_path, encoding):
         stdout, stderr = cli(command, *inputs, "--data-root", root)
         assert display in stdout and not stderr
         published = root / "portfolio.db"
-        assert lifecycle.inspect_database(published) == 1
-        assert "schema version 1" in cli("inspect", published)[0]
+        assert lifecycle.inspect_database(published) == 2
+        assert "schema version 2" in cli("inspect", published)[0]
         _, stderr = cli(command, *inputs, "--data-root", root, expected=1)
         assert display in stderr and "already exists" in stderr
     _, stderr = cli("inspect", tmp_path / "Missing \u8cc7.db", expected=1)
@@ -255,7 +255,7 @@ def test_publication_and_cleanup_failures_preserve_both_causes(tmp_path, monkeyp
             stderr = errors.buffer.getvalue().decode("cp1252")
         assert "publication denied" in stderr and "unlink denied" in stderr and "\\u8cc7" in stderr
     assert not (root / "portfolio.db").exists()
-    assert lifecycle.inspect_database(lifecycle.create_database(root)) == 1
+    assert lifecycle.inspect_database(lifecycle.create_database(root)) == 2
     assert retained.is_file()
 
 
@@ -293,7 +293,7 @@ def test_persistent_backup_contention_does_not_publish(source, tmp_path, monkeyp
     ("ALTER TABLE instruments DROP COLUMN sector", "Incompatible database schema"),
     ("CREATE INDEX extra ON portfolios(currency)", "Incompatible database schema"),
     ("PRAGMA user_version=1; CREATE TRIGGER extra AFTER INSERT ON portfolios BEGIN SELECT 1; END", "Incompatible"),
-    ("PRAGMA user_version=2", "Unsupported schema version"),
+    ("PRAGMA user_version=3", "Unsupported schema version"),
     ("INSERT INTO cash_flows VALUES (1, 999, '2024-01-02', 'DEPOSIT', 1, 'USD', 'test')", "foreign-key"),
 ])
 def test_reject_bad_schema_or_integrity(source, tmp_path, sql, match):
@@ -447,11 +447,14 @@ def test_adopted_historical_records_and_financial_api_parity(tmp_path, monkeypat
     destination = lifecycle.adopt_database(source, tmp_path / "managed")
     assert source.read_bytes() == before
     assert lifecycle.inspect_database(source) == 0
-    assert lifecycle.inspect_database(destination) == 1
+    assert lifecycle.inspect_database(destination) == 2
     with closing(get_connection(source, read_only=True)) as original, closing(
         get_connection(destination, read_only=True)
     ) as adopted:
-        assert tuple(original.iterdump()) == tuple(adopted.iterdump())
+        assert tuple(original.iterdump()) == tuple(
+            statement for statement in adopted.iterdump()
+            if all(name not in statement for name in ("database_metadata", "operation_receipts"))
+        )
         portfolio_id = original.execute("SELECT MIN(id) FROM portfolios").fetchone()[0]
 
     prefix = f"/api/portfolios/{portfolio_id}"

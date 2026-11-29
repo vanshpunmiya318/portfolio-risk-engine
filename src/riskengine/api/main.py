@@ -43,6 +43,7 @@ from riskengine.risk.holdings_service import (
 )
 
 from riskengine.db.application_writes import ApplicationWriteError, ApplicationWrites
+from riskengine.db.operation_receipts import DurableExecutor
 from riskengine.db.application_transactions import TransactionError, TransactionExecutor
 from riskengine.db.connection import get_read_only_connection
 from riskengine.db.maintenance_lock import application_database_ownership
@@ -85,6 +86,7 @@ def select_database() -> DatabaseSelection:
 async def lifespan(application: FastAPI):
     previous_access = getattr(application.state, "local_access", None)
     previous_transactions = getattr(application.state, "database_transactions", None)
+    previous_durable_executor = getattr(application.state, "durable_executor", None)
     access = load_local_access()
     selection = select_database()
     with application_database_ownership(selection.path):
@@ -95,6 +97,10 @@ async def lifespan(application: FastAPI):
             data_root=os.environ.get("RISKENGINE_WRITE_DATA_ROOT"),
         )
         application.state.database_transactions = TransactionExecutor(writes)
+        def durable_executor(*, file_identity, reauthorize):
+            return DurableExecutor(writes, file_identity=file_identity, reauthorize=reauthorize)
+
+        application.state.durable_executor = durable_executor
         application.state.mutation_tickets = MutationTickets()
         application.state.database_context_key = secrets.token_bytes(32)
         application.state.database_generation = access.generation if access else secrets.token_urlsafe(16)
@@ -107,6 +113,7 @@ async def lifespan(application: FastAPI):
         finally:
             application.state.local_access = previous_access
             application.state.database_transactions = previous_transactions
+            application.state.durable_executor = previous_durable_executor
 
 
 def database_context(state) -> tuple[str, tuple[int, int]]:
@@ -211,7 +218,7 @@ def list_portfolios(request: Request):
         availability = "unavailable"
         if executor.writes_configured:
             try:
-                executor.probe(identity)
+                executor.probe_portfolios(identity)
                 availability = "available"
             except ApplicationWriteError as error:
                 availability = "unknown" if error.reason == "connection_failure" else "unavailable"
@@ -306,7 +313,7 @@ def execute_portfolio_mutation(request: Request, ticket: str | None, command: Co
 
     result = TicketResult(ticket=ticket, outcome="unknown")
     try:
-        state.database_transactions.run(operation, expected_identity=identity)
+        state.database_transactions.run_portfolio(operation, expected_identity=identity)
         result = TicketResult(ticket=ticket, outcome="committed", portfolio=portfolio)
     except TransactionError as error:
         failure = mutation_http_error(error)

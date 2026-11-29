@@ -3,8 +3,8 @@ from datetime import datetime, timezone
 import pandas as pd
 import yfinance as yf
 
-from riskengine.db.connection import get_connection
 from riskengine.db.instruments import get_or_create_instrument
+from riskengine.db.legacy_writes import check_legacy_target, legacy_write_connection
 from riskengine.db.prices import add_prices_from_dataframe
 
 
@@ -152,6 +152,7 @@ def ingest_prices(
     currency,
     sector=None,
 ):
+    check_legacy_target(db_path)
     data = fetch_prices(
         ticker,
         start_date,
@@ -163,7 +164,7 @@ def ingest_prices(
 
     validate_prices(data)
 
-    with get_connection(db_path) as connection:
+    with legacy_write_connection(db_path) as connection:
         with connection:
             instrument_id = get_or_create_instrument(
                 connection,

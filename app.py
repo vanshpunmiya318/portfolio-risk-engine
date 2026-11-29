@@ -85,7 +85,7 @@ st.markdown(
 
 @st.cache_data(ttl=60)
 def load_live_benchmark(db_path, start_date, end_date, database_version):
-    with get_connection(db_path) as connection:
+    with get_connection(db_path, read_only=True) as connection:
         prices = pd.read_sql_query(
             """
             SELECT p.date, p.close
@@ -114,7 +114,7 @@ def load_live_benchmark(db_path, start_date, end_date, database_version):
 def load_live_portfolio_curve(
     db_path, portfolio_id, start_date, end_date, database_version
 ):
-    with get_connection(db_path) as connection:
+    with get_connection(db_path, read_only=True) as connection:
         return get_portfolio_equity_curve(
             connection,
             portfolio_id,
@@ -162,7 +162,7 @@ st.sidebar.caption("Demonstration portfolio · Not live trading")
 # Update market data from the existing incremental updater.
 with st.sidebar.expander("Market Data", expanded=True):
     if DATABASE.is_file():
-        with get_connection(DATABASE, read_only=DEMO_MODE) as status_connection:
+        with get_connection(DATABASE, read_only=True) as status_connection:
             latest_by_ticker = pd.read_sql_query(
                 """
                 SELECT i.ticker, MAX(p.date) AS latest_date
@@ -223,7 +223,7 @@ with st.sidebar.expander("Market Data", expanded=True):
         st.caption("Missing scripts/update_market_prices.py")
 
 
-with get_connection(DATABASE, read_only=DEMO_MODE) as connection:
+with get_connection(DATABASE, read_only=True) as connection:
     portfolio_row = connection.execute(
         "SELECT id FROM portfolios ORDER BY id LIMIT 1"
     ).fetchone()
@@ -276,7 +276,7 @@ benchmark_prices = load_live_benchmark(
 # Match the original benchmark's starting investment date.
 benchmark_start_date = PORTFOLIO_START_DATE
 
-with get_connection(DATABASE, read_only=DEMO_MODE) as connection:
+with get_connection(DATABASE, read_only=True) as connection:
     benchmark_start_price = connection.execute(
         """
         SELECT p.close
@@ -332,7 +332,7 @@ def load_live_daily_returns(
     dates,
     database_version,
 ):
-    with get_connection(db_path) as connection:
+    with get_connection(db_path, read_only=True) as connection:
         return get_portfolio_daily_returns(
             connection=connection,
             portfolio_id=portfolio_id,
@@ -476,7 +476,7 @@ elif page == "Holdings":
         st.error("Historical portfolio database not found.")
         st.stop()
 
-    with get_connection(DATABASE, read_only=DEMO_MODE) as connection:
+    with get_connection(DATABASE, read_only=True) as connection:
         portfolios = pd.read_sql_query(
             "SELECT id, name FROM portfolios ORDER BY name",
             connection,
@@ -580,7 +580,7 @@ elif page == "Transactions":
         st.error("Portfolio database not found.")
         st.stop()
 
-    with get_connection(DATABASE, read_only=DEMO_MODE) as connection:
+    with get_connection(DATABASE, read_only=True) as connection:
         portfolios = pd.read_sql_query(
             "SELECT id, name FROM portfolios ORDER BY name",
             connection,
@@ -602,7 +602,7 @@ elif page == "Transactions":
         ].iloc[0]
     )
 
-    with get_connection(DATABASE, read_only=DEMO_MODE) as connection:
+    with get_connection(DATABASE, read_only=True) as connection:
         transactions = pd.read_sql_query(
             """
             SELECT
@@ -1031,7 +1031,7 @@ elif page == "Reports":
         "benchmark comparison, and performance attribution."
     )
 
-    with get_connection(DATABASE, read_only=DEMO_MODE) as connection:
+    with get_connection(DATABASE, read_only=True) as connection:
         attribution = calculate_performance_attribution(
             connection,
             active_portfolio_id,

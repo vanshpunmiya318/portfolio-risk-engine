@@ -7,7 +7,9 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from riskengine.db.application_transactions import MutationRejected, Transaction, TransactionError
+from riskengine.db.application_transactions import (
+    INSERT_PORTFOLIO, RENAME_PORTFOLIO, MutationRejected, Transaction, TransactionError,
+)
 from riskengine.db.portfolios import normalise_currency
 
 BASE_CURRENCIES = ("USD", "EUR")
@@ -100,7 +102,7 @@ def _require_unique_name(transaction: Transaction, name: str, exclude: int | Non
 def create_portfolio(transaction: Transaction, name: str, currency: str) -> tuple:
     _require_unique_name(transaction, name)
     row = transaction.execute(
-        "INSERT INTO portfolios(name, currency) VALUES (?, ?) RETURNING id, name, currency",
+        INSERT_PORTFOLIO,
         (name, currency),
     )[0]
     if not 0 < row[0] <= MAX_CLIENT_ID:
@@ -117,7 +119,7 @@ def rename_portfolio(transaction: Transaction, identity: int, name: str) -> tupl
         return previous
     _require_unique_name(transaction, name, exclude=identity)
     return transaction.execute(
-        "UPDATE portfolios SET name = ? WHERE id = ? RETURNING id, name, currency",
+        RENAME_PORTFOLIO,
         (name, identity),
     )[0]
 

@@ -17,7 +17,7 @@ from riskengine.api import main
 from riskengine.db import maintenance
 from riskengine.db.application_transactions import TransactionExecutor
 from riskengine.db.application_writes import ApplicationWriteError, ApplicationWrites
-from riskengine.db.lifecycle import create_database
+from managed_fixtures import create_v1 as create_database
 from riskengine.db.maintenance_lock import MaintenanceError, database_ownership, pending_path
 
 
@@ -436,6 +436,12 @@ def test_cli_default_explicit_target_and_confirmation(db, tmp_path, monkeypatch)
     assert cli("verify", str(backup)).returncode == 0
     assert cli("restore", str(backup), "--data-root", str(db.parent)).returncode == 2
     assert cli("restore", str(backup), "--data-root", str(db.parent), "--confirm").returncode == 0
+    assert cli("migrate", "--data-root", str(db.parent)).returncode == 2
+    migration = cli("migrate", "--data-root", str(db.parent), "--confirm")
+    assert migration.returncode == 0, migration.stderr
+    assert b"Safety backup image SHA-256:" in migration.stdout
+    assert b"Activated image SHA-256:" in migration.stdout
+    assert cli("verify", str(backup)).returncode == 0
 
 
 def _interrupt_writer(db):
