@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from functools import partial
 from http.client import HTTPConnection
 import json
 from threading import Event
@@ -21,7 +22,7 @@ DIRECTORY = "/api/portfolios"
 OPERATIONS = DIRECTORY + "/mutations"
 
 
-@pytest.fixture(params=[create_v1, create_database], ids=["v1", "v2"])
+@pytest.fixture(params=[create_v1, partial(create_database, schema=2)], ids=["v1", "v2"])
 def managed(tmp_path, monkeypatch, request):
     root = tmp_path / "managed"
     path = request.param(root)
@@ -249,7 +250,7 @@ def test_registry_retains_running_entries_and_fences_expired_tickets():
 
 
 def test_replacement_rejects_prepared_target_and_financial_context(managed, monkeypatch, tmp_path):
-    replacement = create_database(tmp_path / "replacement")
+    replacement = create_database(tmp_path / "replacement", schema=2)
     with closing(get_connection(replacement)) as database, database:
         database.execute("INSERT INTO portfolios VALUES (1, 'Different database', 'EUR')")
     with serving(monkeypatch) as port:

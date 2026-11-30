@@ -22,7 +22,7 @@ from scripts import build_historical_portfolio, update_market_prices
 
 
 def test_supported_legacy_writers_refuse_v2_before_mutation(tmp_path, monkeypatch):
-    path = create_database(tmp_path / "managed")
+    path = create_database(tmp_path / "managed", schema=2)
     monkeypatch.setenv("RISKENGINE_DB", str(path))
     monkeypatch.setenv("RISKENGINE_ALLOW_TRANSACTION_WRITES", "1")
     before = hashlib.sha256(path.read_bytes()).digest()
@@ -101,7 +101,7 @@ def test_price_backup_publication(tmp_path, monkeypatch, version, case):
     backup = path.with_name(f"{path.stem}_backup_20261128_010203.db")
     if case == "collision":
         # Insert the competing destination at actual publication time.
-        sentinel = create_database(tmp_path / "original-backup").read_bytes()
+        sentinel = create_database(tmp_path / "original-backup", schema=2).read_bytes()
         publication = update_market_prices._publish
 
         def collide(image, destination):

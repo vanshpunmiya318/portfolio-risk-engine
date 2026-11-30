@@ -193,10 +193,12 @@ Windows CMD. Both create a new `%LOCALAPPDATA%\Portfolio Risk Engine\portfolio.d
 .venv\Scripts\python.exe -m riskengine.db.lifecycle adopt "D:\My Portfolio\existing.db"
 ```
 
-`create` starts with empty tables. `adopt` copies a compatible v0, v1 or v2 database using a
+`create` starts with empty V3 tables. Pass `--schema-version 2` to create V2
+explicitly or `--schema-version 3` to specify the current creation default.
+`adopt` still defaults to V2 and copies a compatible v0, v1 or v2 database using a
 SQLite snapshot, including committed WAL data visible to SQLite. It preserves the source
 and copies the financial and reference records with their existing IDs. Both commands produce
-a validated managed v2 database with a new database identity and active write epoch. When
+a validated managed database with a new database identity and active write epoch. When
 adopting v2, copied receipts retain their original epochs as historical records. They cannot
 acknowledge operations in the adopted database's active epoch. Both
 commands refuse to replace an existing database. Use `--data-root "D:\My Portfolio\Isolated"` after
@@ -440,13 +442,14 @@ A filename collision leaves both the prior backup and the source database intact
 
 #### Explicit V3 lifecycle and application support
 
-Managed creation still defaults to V2. Use explicit offline migration or adoption
-to select V3. Application startup never migrates a database. Validated V3 supports
+Fresh managed creation defaults to V3. Adoption continues to default to V2.
+Specify `--schema-version 3` for V3 adoption. An existing V2 database can be
+upgraded through explicit offline migration. Application startup never migrates a database. Validated V3 supports
 the existing portfolio directory, financial reads, reports and read-only instrument
 catalog. The protected local application can create and rename portfolios and record
 USD or EUR deposits and withdrawals on eligible V3 targets. Select V3 without a
 write root for read-only access. Catalog changes and investment entry remain future
-work. Explicit V3 creation leaves the catalog and financial ledgers empty.
+work. Fresh V3 creation leaves the catalog and financial ledgers empty.
 
 V2-to-V3 migration preserves the logical database identity, active write epoch,
 existing financial effects and receipt fingerprints. Restart the app, renew the
@@ -638,7 +641,7 @@ set "PHASE26_ROOT=%TEMP%\riskengine-phase26-%RANDOM%-%RANDOM%"
 set "PHASE26_V2=%PHASE26_ROOT%\v2"
 set "PHASE26_V1=%PHASE26_ROOT%\v1"
 mkdir "%PHASE26_ROOT%"
-.venv\Scripts\python.exe -m riskengine.db.lifecycle create --data-root "%PHASE26_V2%"
+.venv\Scripts\python.exe -m riskengine.db.lifecycle create --schema-version 2 --data-root "%PHASE26_V2%"
 .venv\Scripts\python.exe -m riskengine.db.lifecycle inspect "%PHASE26_V2%\portfolio.db"
 set "RISKENGINE_DEMO="
 set "RISKENGINE_API_MODE="

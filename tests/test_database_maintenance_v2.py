@@ -40,7 +40,7 @@ def add_receipt(path):
 
 @pytest.mark.parametrize("command", ["verify", "restore"])
 def test_missing_bundle_cli_preserves_active_database(tmp_path, monkeypatch, capsys, command):
-    active = lifecycle.create_database(tmp_path / "managed")
+    active = lifecycle.create_database(tmp_path / "managed", schema=2)
     before = active.read_bytes()
     args = ["maintenance", command, str(tmp_path / "missing.riskbackup")]
     if command == "restore":

@@ -5,9 +5,46 @@ database. After each launch, type `stop` and wait for both services to exit
 before continuing with offline commands. Stop on any failed command or unexpected
 database path or schema.
 
+## Fresh default V3
+
+```cmd
+set "FRESH_V3=%TEMP%\riskengine-fresh-v3-%RANDOM%-%RANDOM%"
+mkdir "%FRESH_V3%"
+.venv\Scripts\python.exe -m riskengine.db.lifecycle create --data-root "%FRESH_V3%\default"
+.venv\Scripts\python.exe -m riskengine.db.lifecycle inspect "%FRESH_V3%\default\portfolio.db"
+.venv\Scripts\python.exe -m riskengine.db.lifecycle create --schema-version 2 --data-root "%FRESH_V3%\explicit-v2"
+.venv\Scripts\python.exe -m riskengine.db.lifecycle inspect "%FRESH_V3%\explicit-v2\portfolio.db"
+set "RISKENGINE_DEMO="
+set "RISKENGINE_DB=%FRESH_V3%\default\portfolio.db"
+set "RISKENGINE_WRITE_DATA_ROOT=%FRESH_V3%\default"
+dev.cmd
+```
+
+The two inspections should report schemas **3** and **2**, respectively.
+In the browser create a USD portfolio named **Fresh V3 check**. In Transactions
+record a deposit of **$100** and a withdrawal of **$25** using the server's
+current date. Verify exactly two movements, and check that recorded cash and net
+external contributions each show **$75.00**. In the same signed-in browser tab,
+open the developer console and run
+`fetch('/api/instruments').then(r => { if (!r.ok) throw Error(r.status); return r.json(); }).then(console.log)`.
+The response should contain `"instruments": []`. Stop the application.
+
+```cmd
+.venv\Scripts\python.exe -m riskengine.db.maintenance backup --data-root "%FRESH_V3%\default"
+set "FRESH_V3_BUNDLE="
+for %F in ("%FRESH_V3%\default\backups\backup-*.riskbackup") do @if exist "%~fF" set "FRESH_V3_BUNDLE=%~fF"
+.venv\Scripts\python.exe -m riskengine.db.maintenance verify "%FRESH_V3_BUNDLE%"
+set "RISKENGINE_DB="
+set "RISKENGINE_WRITE_DATA_ROOT="
+```
+
+Verification should report schema **3**.
+
+## Explicit V2-to-V3 migration
+
 ```cmd
 set "PRE_V3=%TEMP%\riskengine-v3-%RANDOM%-%RANDOM%"
-mkdir "%PRE_V3%" && .venv\Scripts\python.exe -m riskengine.db.lifecycle create --data-root "%PRE_V3%\managed"
+mkdir "%PRE_V3%" && .venv\Scripts\python.exe -m riskengine.db.lifecycle create --schema-version 2 --data-root "%PRE_V3%\managed"
 set "PRE_V3_DATA=%PRE_V3%\managed"
 .venv\Scripts\python.exe -m riskengine.db.lifecycle inspect "%PRE_V3_DATA%\portfolio.db"
 set "RISKENGINE_DEMO="

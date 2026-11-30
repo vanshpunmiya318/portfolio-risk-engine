@@ -25,7 +25,7 @@ from test_api_cache_policy import request as asgi_request
 
 @pytest.fixture
 def active(tmp_path):
-    return lifecycle.create_database(tmp_path / "managed")
+    return lifecycle.create_database(tmp_path / "managed", schema=2)
 
 
 def seed(path):
@@ -84,7 +84,7 @@ def test_private_activation_and_public_gates(active, tmp_path, populated):
             operation(active.parent)
     assert lifecycle.inspect_database(active) == 3
     assert backups(active) == [result.preserved]
-    assert lifecycle.DEFAULT_MANAGED_SCHEMA_VERSION == 2
+    assert lifecycle.DEFAULT_ADOPT_SCHEMA_VERSION == 2
     assert sha256(active.read_bytes()).hexdigest() == result.activated_digest
 
 
@@ -347,7 +347,7 @@ def managed_fixture(root, version):
             db.execute("INSERT INTO portfolios VALUES (1,'Older','EUR')")
             db.execute("INSERT INTO cash_flows VALUES (9,1,'2026-01-01','DEPOSIT',100,'EUR','test')")
         return path
-    path = lifecycle.create_database(root)
+    path = lifecycle.create_database(root, schema=2)
     seed(path)
     if version == 3:
         maintenance.migrate_database(root, to_version=3)

@@ -36,7 +36,7 @@ def seed(path):
 
 @pytest.fixture
 def ledger(tmp_path, monkeypatch):
-    path = lifecycle.create_database(tmp_path / "managed")
+    path = lifecycle.create_database(tmp_path / "managed", schema=2)
     seed(path)
     monkeypatch.setenv("RISKENGINE_DB", str(path))
     monkeypatch.setenv("RISKENGINE_WRITE_DATA_ROOT", str(path.parent))
@@ -147,7 +147,7 @@ def test_strict_input_session_context_and_utc(ledger, monkeypatch):
 @pytest.mark.parametrize("mode", ["v1", "read_only", "legacy"])
 def test_summary_remains_available_without_entry(tmp_path, monkeypatch, mode):
     root = tmp_path / mode
-    path = create_v1(root) if mode == "v1" else lifecycle.create_database(root)
+    path = create_v1(root) if mode == "v1" else lifecycle.create_database(root, schema=2)
     seed(path)
     monkeypatch.setenv("RISKENGINE_DB", str(path))
     monkeypatch.delenv("RISKENGINE_DEMO", raising=False)

@@ -41,7 +41,7 @@ def assert_failure(failure, reason, phase, outcome):
 
 
 def test_v2_portfolio_grant_cannot_write_ledger_or_receipt_tables(tmp_path):
-    path = create_v2(tmp_path / "managed")
+    path = create_v2(tmp_path / "managed", schema=2)
     executor = executor_for(path)
     with closing(get_read_only_connection(path)) as connection:
         info = path.stat()

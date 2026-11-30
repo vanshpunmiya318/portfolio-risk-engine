@@ -22,7 +22,7 @@ from test_operation_receipts import context, counts, grant
 
 @pytest.fixture
 def ledger(tmp_path):
-    path = lifecycle.create_database(tmp_path / "managed")
+    path = lifecycle.create_database(tmp_path / "managed", schema=2)
     with closing(lifecycle.get_connection(path)) as db, db:
         db.execute("INSERT INTO portfolios VALUES (1,'Cash','USD'), (2,'Other','EUR'), (3,'Inherited','GBP')")
     return path

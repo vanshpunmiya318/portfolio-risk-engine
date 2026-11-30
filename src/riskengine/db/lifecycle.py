@@ -24,7 +24,8 @@ from riskengine.db.schema.loader import CATALOG_SCHEMA_VERSION, create_schema, s
 
 SCHEMA_VERSION = 1
 RECEIPT_SCHEMA_VERSION = 2
-DEFAULT_MANAGED_SCHEMA_VERSION = RECEIPT_SCHEMA_VERSION
+DEFAULT_CREATE_SCHEMA_VERSION = CATALOG_SCHEMA_VERSION
+DEFAULT_ADOPT_SCHEMA_VERSION = RECEIPT_SCHEMA_VERSION
 SUPPORTED_SCHEMA_VERSIONS = (0, SCHEMA_VERSION, RECEIPT_SCHEMA_VERSION)
 FINANCIAL_RECEIPT_VERSIONS = (RECEIPT_SCHEMA_VERSION, CATALOG_SCHEMA_VERSION)
 APPLICATION_SCHEMA_VERSIONS = (0, SCHEMA_VERSION, *FINANCIAL_RECEIPT_VERSIONS)
@@ -470,7 +471,7 @@ def _provisioning_file(destination: Path) -> Iterator[Path]:
                 raise failure from cleanup_errors[0][1]
 
 
-def _finalize_database(path: Path, target_version: int = DEFAULT_MANAGED_SCHEMA_VERSION) -> None:
+def _finalize_database(path: Path, target_version: int) -> None:
     with closing(get_connection(path)) as connection:
         # A source in WAL mode can carry that setting into its backup. Publish
         # a standalone file with no dependency on temporary SQLite sidecars.
@@ -502,13 +503,13 @@ def _check_target_version(version: int) -> None:
         raise DatabaseLifecycleError("Choose managed schema version 2 or 3.")
 
 
-def create_database(data_root: Path | None = None, *, schema: int = DEFAULT_MANAGED_SCHEMA_VERSION) -> Path:
+def create_database(data_root: Path | None = None, *, schema: int = DEFAULT_CREATE_SCHEMA_VERSION) -> Path:
     _check_target_version(schema)
     destination = managed_database_path(data_root)
     with _provisioning_file(destination) as temporary:
         if schema == RECEIPT_SCHEMA_VERSION:
             create_schema(temporary)
-            _finalize_database(temporary)
+            _finalize_database(temporary, schema)
         else:
             with closing(get_connection(temporary)) as connection, connection:
                 connection.executescript(schema_sql(schema))
@@ -537,7 +538,7 @@ def _copy_snapshot(source: sqlite3.Connection, target: sqlite3.Connection) -> No
     source.backup(target, pages=128, progress=progress, sleep=0.1)
 
 
-def adopt_database(source: Path, data_root: Path | None = None, *, schema: int = DEFAULT_MANAGED_SCHEMA_VERSION) -> Path:
+def adopt_database(source: Path, data_root: Path | None = None, *, schema: int = DEFAULT_ADOPT_SCHEMA_VERSION) -> Path:
     _check_target_version(schema)
     destination = managed_database_path(data_root)
     _check_destination(destination)
@@ -548,10 +549,7 @@ def adopt_database(source: Path, data_root: Path | None = None, *, schema: int =
         with _provisioning_file(destination) as temporary:
             with closing(get_connection(temporary)) as target_connection:
                 _copy_snapshot(source_connection, target_connection)
-            if schema == DEFAULT_MANAGED_SCHEMA_VERSION:
-                _finalize_database(temporary)
-            else:
-                _finalize_database(temporary, schema)
+            _finalize_database(temporary, schema)
             with closing(get_connection(temporary, read_only=True)) as target:
                 _verify_offline_rows(source_connection, target, version, metadata_changed=True)
                 if version != CATALOG_SCHEMA_VERSION and schema == CATALOG_SCHEMA_VERSION:
@@ -571,9 +569,9 @@ def main() -> int:
     create = commands.add_parser("create", help="Create an empty managed database.")
     adopt = commands.add_parser("adopt", help="Copy a compatible database into managed storage.")
     inspect = commands.add_parser("inspect", help="Verify compatibility and show the schema version.")
-    for command in (create, adopt):
+    for command, default_version in ((create, DEFAULT_CREATE_SCHEMA_VERSION), (adopt, DEFAULT_ADOPT_SCHEMA_VERSION)):
         command.add_argument("--data-root", type=Path, help="Use an alternate absolute local data directory.")
-        command.add_argument("--schema-version", type=int, choices=(2, 3), default=DEFAULT_MANAGED_SCHEMA_VERSION)
+        command.add_argument("--schema-version", type=int, choices=(2, 3), default=default_version)
     for command in (adopt, inspect):
         command.add_argument("database", type=Path)
     args = parser.parse_args()

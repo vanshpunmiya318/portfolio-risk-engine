@@ -65,7 +65,7 @@ def assert_failure(error, reason, outcome):
 
 @pytest.mark.parametrize("mode", ["v1", "v2", "durable"])
 def test_managed_writer_slot_protects_probe_and_preserves_hot_journal(tmp_path, monkeypatch, mode):
-    path = (create_v1 if mode == "v1" else lifecycle.create_database)(tmp_path / "managed")
+    path = create_v1(tmp_path / "managed") if mode == "v1" else lifecycle.create_database(tmp_path / "managed", schema=2)
     with closing(lifecycle.get_connection(path)) as db, db:
         db.execute("INSERT INTO portfolios VALUES (1, ?, 'USD')", ("a" * 1_000_000,))
     writes = grant(path)

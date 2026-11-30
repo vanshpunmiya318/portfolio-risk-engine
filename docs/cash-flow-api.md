@@ -158,7 +158,7 @@ maintenance marker. Wait for both launcher processes to exit after typing `stop`
 set "CASH_TEST=%TEMP%\riskengine-cash-%RANDOM%-%RANDOM%"
 set "CASH_V2=%CASH_TEST%\v2"
 set "CASH_V1=%CASH_TEST%\v1"
-.venv\Scripts\python.exe -B -m riskengine.db.lifecycle create --data-root "%CASH_V2%"
+.venv\Scripts\python.exe -B -m riskengine.db.lifecycle create --schema-version 2 --data-root "%CASH_V2%"
 .venv\Scripts\python.exe -B -m riskengine.db.lifecycle inspect "%CASH_V2%\portfolio.db"
 set "RISKENGINE_DEMO="
 set "RISKENGINE_API_MODE="

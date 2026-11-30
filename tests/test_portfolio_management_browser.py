@@ -287,7 +287,7 @@ def test_browser_create_switch_rename_reload_and_reconcile(managed, monkeypatch,
         assert js("document.querySelectorAll('.active-portfolio option').length") == 4
         wait("[...document.querySelectorAll('button')].some(b=>b.textContent==='Generate fresh Markdown'&&!b.disabled)")
 
-        replacement = create_database(tmp_path / "browser-replacement")
+        replacement = create_database(tmp_path / "browser-replacement", schema=2)
         with closing(get_connection(replacement)) as db, db:
             db.execute("INSERT INTO portfolios VALUES (3, 'Other database', 'EUR')")
         replacement.replace(managed)

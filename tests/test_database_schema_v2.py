@@ -37,9 +37,9 @@ def test_legacy_schema_is_preserved_with_v2_defaults(staged, tmp_path):
     adopted = lifecycle.adopt_database(staged, tmp_path / "adopted")
     assert lifecycle.inspect_database(adopted) == 2
     assert lifecycle.inspect_database(staged) == 0
-    created = lifecycle.create_database(tmp_path / "created")
+    created = lifecycle.create_database(tmp_path / "created", schema=2)
     assert lifecycle.inspect_database(created) == 2
-    second = lifecycle.create_database(tmp_path / "second")
+    second = lifecycle.create_database(tmp_path / "second", schema=2)
     with closing(get_connection(created, read_only=True)) as first, closing(get_connection(second, read_only=True)) as other:
         first_metadata = lifecycle.read_database_metadata(first)
         second_metadata = lifecycle.read_database_metadata(other)
@@ -218,7 +218,7 @@ def test_migration_and_restore_preserve_financial_data_and_read_contract(golden_
         assert rows() == before
         assert [request(main.app, variant) for variant in variants] == expected
     adopted = lifecycle.adopt_database(path, tmp_path / "adopted-v2")
-    provisioned = lifecycle.create_database(tmp_path / "new-v2")
+    provisioned = lifecycle.create_database(tmp_path / "new-v2", schema=2)
     with closing(get_connection(provisioned)) as db, db:
         for table, records in zip(tables, before, strict=True):
             if records:

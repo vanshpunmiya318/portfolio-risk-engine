@@ -23,9 +23,10 @@ from test_api_database import get
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_opt_in_v3_creation_and_cli_default(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("selection", [[], ["--schema-version", "3"]], ids=["default", "explicit"])
+def test_v3_creation_cli(tmp_path, monkeypatch, capsys, selection):
     root = tmp_path / "v3"
-    monkeypatch.setattr(sys, "argv", ["lifecycle", "create", "--schema-version", "3", "--data-root", str(root)])
+    monkeypatch.setattr(sys, "argv", ["lifecycle", "create", *selection, "--data-root", str(root)])
     candidates = iter([bytes(16), b"d" * 16, b"d" * 16, bytes(16), b"e" * 16])
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "uuid4", lambda: SimpleNamespace(bytes=next(candidates)))
@@ -40,13 +41,26 @@ def test_opt_in_v3_creation_and_cli_default(tmp_path, monkeypatch, capsys):
         for table in ("portfolios", "transactions", "cash_flows", "instruments", "instrument_listings",
                       "instrument_provider_mappings", "operation_receipts", "instrument_catalog_receipts"):
             assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
-    assert lifecycle.inspect_database(lifecycle.create_database(tmp_path / "default")) == 2
+    another = lifecycle.create_database(tmp_path / "default")
+    assert lifecycle.inspect_database(another) == 3
+    with closing(get_connection(another, read_only=True)) as db:
+        fresh = lifecycle.read_database_metadata(db)
+        assert fresh.database_id != metadata.database_id
+        assert fresh.active_write_epoch not in (fresh.database_id, metadata.active_write_epoch)
     for unsupported in (1, 4, True, 3.0):
         with pytest.raises(lifecycle.DatabaseLifecycleError, match="version 2 or 3"):
             lifecycle.create_database(tmp_path / "invalid", schema=unsupported)
     assert not (tmp_path / "invalid").exists()
     with pytest.raises(lifecycle.DatabaseLifecycleError, match="already exists"):
         lifecycle.create_database(root, schema=3)
+
+
+def test_explicit_v2_creation_cli(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "v2"
+    monkeypatch.setattr(sys, "argv", ["lifecycle", "create", "--schema-version", "2", "--data-root", str(root)])
+    assert lifecycle.main() == 0
+    assert "schema version 2" in capsys.readouterr().out
+    assert lifecycle.inspect_database(root / "portfolio.db") == 2
 
 
 @pytest.mark.parametrize("version", [0, 1, 2, 3])
@@ -136,7 +150,7 @@ def test_default_path_is_lazy(tmp_path, monkeypatch):
 def test_create_empty_and_refuse_overwrite(tmp_path):
     root = tmp_path / "Portfolio café 資料"
     path = lifecycle.create_database(root)
-    assert lifecycle.inspect_database(path) == 2
+    assert lifecycle.inspect_database(path) == 3
     with closing(get_connection(path)) as connection:
         for table in ("portfolios", "instruments", "transactions", "cash_flows", "prices",
                       "corporate_actions", "corporate_action_coverage"):
@@ -168,12 +182,12 @@ def test_concurrent_publish_never_clobbers(tmp_path, monkeypatch):
             except lifecycle.DatabaseLifecycleError as error:
                 assert "Another operation" in str(error)
     assert outcomes == [tmp_path / "portfolio.db"]
-    assert lifecycle.inspect_database(outcomes[0]) == 2
+    assert lifecycle.inspect_database(outcomes[0]) == 3
     assert_no_artifacts(tmp_path)
 
 
-@pytest.mark.parametrize("step", ["create_schema", "_finalize_database", "_publish"])
-def test_create_failure_cleanup_and_retry(tmp_path, monkeypatch, step):
+@pytest.mark.parametrize(("schema", "step"), [(2, "create_schema"), (2, "_finalize_database"), (3, "_publish")])
+def test_create_failure_cleanup_and_retry(tmp_path, monkeypatch, schema, step):
     def fail(path, *args):
         assert path.is_file()
         raise PermissionError("injected failure")
@@ -181,9 +195,9 @@ def test_create_failure_cleanup_and_retry(tmp_path, monkeypatch, step):
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, step, fail)
         with pytest.raises(PermissionError, match="injected failure"):
-            lifecycle.create_database(tmp_path)
+            lifecycle.create_database(tmp_path, schema=schema)
     assert list(tmp_path.iterdir()) == []
-    assert lifecycle.inspect_database(lifecycle.create_database(tmp_path)) == 2
+    assert lifecycle.inspect_database(lifecycle.create_database(tmp_path, schema=schema)) == schema
 
 
 def test_schema_loader_rolls_back_incomplete_ddl(tmp_path, monkeypatch):
@@ -302,13 +316,13 @@ def test_unicode_cli_with_redirected_output(source, tmp_path, encoding):
         return output
 
     display = "\\u8cc7" if encoding == "cp1252" else "\u8cc7"
-    for command, inputs in (("create", ()), ("adopt", (source,))):
+    for command, inputs, version in (("create", (), 3), ("adopt", (source,), 2)):
         root = tmp_path / f"{command} \u8cc7"
         stdout, stderr = cli(command, *inputs, "--data-root", root)
         assert display in stdout and not stderr
         published = root / "portfolio.db"
-        assert lifecycle.inspect_database(published) == 2
-        assert "schema version 2" in cli("inspect", published)[0]
+        assert lifecycle.inspect_database(published) == version
+        assert f"schema version {version}" in cli("inspect", published)[0]
         _, stderr = cli(command, *inputs, "--data-root", root, expected=1)
         assert display in stderr and "already exists" in stderr
     _, stderr = cli("inspect", tmp_path / "Missing \u8cc7.db", expected=1)
@@ -344,7 +358,7 @@ def test_publication_and_cleanup_failures_preserve_both_causes(tmp_path, monkeyp
             stderr = errors.buffer.getvalue().decode("cp1252")
         assert "publication denied" in stderr and "unlink denied" in stderr and "\\u8cc7" in stderr
     assert not (root / "portfolio.db").exists()
-    assert lifecycle.inspect_database(lifecycle.create_database(root)) == 2
+    assert lifecycle.inspect_database(lifecycle.create_database(root)) == 3
     assert retained.is_file()
 
 
@@ -437,7 +451,7 @@ def test_adoption_failure_keeps_source_and_removes_temporary(source, tmp_path, m
             return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, factory=FailingBackup)
         return get_connection(path)
 
-    def fail_validation(path):
+    def fail_validation(path, target_version):
         raise sqlite3.OperationalError("injected validation failure")
 
     if step == "copy":

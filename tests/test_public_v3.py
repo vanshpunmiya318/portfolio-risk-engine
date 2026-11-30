@@ -36,8 +36,49 @@ def records(path, tables):
         return [db.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall() for table in tables]
 
 
+def test_fresh_default_v3_public_workflow(tmp_path, monkeypatch):
+    path = lifecycle.create_database(tmp_path / "fresh")
+    assert lifecycle.inspect_database(path) == 3
+    select(path, monkeypatch)
+    with serving(monkeypatch) as port:
+        assert call(port, "", "/api/portfolios")[0] == 401
+        cookie = issue_cookie(port)
+        assert call(port, cookie, "/ready")[0] == 200
+        assert call(port, cookie)[2]["portfolios"] == []
+        for name, currency in (("Fresh USD", "USD"), ("Fresh EUR", "EUR")):
+            ticket = prepare(port, cookie, name, currency=currency)
+            assert execute(port, cookie, ticket, name, currency=currency)[2]["outcome"] == "committed"
+        ticket = prepare(port, cookie, "Renamed USD", target=1)
+        assert execute(port, cookie, ticket, "Renamed USD", target=1)[2]["portfolio"]["name"] == "Renamed USD"
+        binding = availability(port, cookie)[2]["binding"]
+        for kind, amount, key in (("deposit", "100", 51), ("withdrawal", "25", 52)):
+            result = submit(port, cookie, binding, kind=kind, amount=amount, key=key)
+            assert result[0] == 200
+            assert lookup(port, cookie, binding, key=key)[2] == result[2]
+            assert submit(port, cookie, binding, kind=kind, amount=amount, key=key)[2] == result[2]
+        totals = summary(port, cookie)[2]
+        assert totals["cash_balance"] == totals["net_external_contributions"] == 75
+        history = call(port, cookie, "/api/portfolios/1/transactions")[2]
+        assert len(history["external_cash_flows"]) == 2
+        assert history["trades"] == []
+        assert call(port, cookie, "/api/instruments")[2]["instruments"] == []
+        for route in ("/api/instruments", "/api/portfolios/1/transactions"):
+            assert call(port, cookie, route, "POST", {})[0] == 405
+        report = call(port, cookie, REPORT, **REV_HEADERS)
+        assert report[0] == 200
+        assert report[2]["status"] == "partial"
+    before = path.read_bytes()
+    select(path, monkeypatch, writable=False)
+    with serving(monkeypatch) as port:
+        cookie = issue_cookie(port)
+        assert not availability(port, cookie)[2]["available"]
+        assert summary(port, cookie)[2]["cash_balance"] == 75
+        assert call(port, cookie, "/api/instruments")[2]["instruments"] == []
+    assert path.read_bytes() == before
+
+
 def test_migrated_production_receipts_and_v3_commands(tmp_path, monkeypatch):
-    path = lifecycle.create_database(tmp_path / "active")
+    path = lifecycle.create_database(tmp_path / "active", schema=2)
     assert lifecycle.inspect_database(path) == 2
     select(path, monkeypatch)
     commands = [dict(key=11, amount="100", kind="deposit"), dict(key=12, amount="25", kind="withdrawal")]

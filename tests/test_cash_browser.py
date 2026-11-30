@@ -47,7 +47,7 @@ window.fetch = async (path, init) => {
 @pytest.fixture
 def cash_db(tmp_path, monkeypatch, request):
     version = getattr(request, "param", 2)
-    path = (create_v1 if version == 1 else lifecycle.create_database)(tmp_path / "managed")
+    path = create_v1(tmp_path / "managed") if version == 1 else lifecycle.create_database(tmp_path / "managed", schema=2)
     with closing(get_connection(path)) as db, db:
         db.execute("INSERT INTO portfolios VALUES (1, ?, 'USD'), (2, 'Other portfolio', 'EUR')",
                    ("Primary cash portfolio " + "Long name " * 6,))

@@ -19,7 +19,7 @@ CATALOG = "/api/instruments"
 
 @pytest.fixture
 def managed(tmp_path, monkeypatch):
-    path = lifecycle.create_database(tmp_path / "managed")
+    path = lifecycle.create_database(tmp_path / "managed", schema=2)
     monkeypatch.setenv("RISKENGINE_DB", str(path))
     monkeypatch.delenv("RISKENGINE_DEMO", raising=False)
     return path

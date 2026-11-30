@@ -48,7 +48,7 @@ def test_exact_approved_catalog_ddl():
 
 
 def test_empty_v3_and_existing_capability_boundaries(v3):
-    assert lifecycle.DEFAULT_MANAGED_SCHEMA_VERSION == 2
+    assert lifecycle.DEFAULT_ADOPT_SCHEMA_VERSION == 2
     assert v3.execute("PRAGMA user_version").fetchone() == (3,)
     lifecycle.validate_v3_image(v3)
     assert maintenance._validate_managed(v3) == 3
