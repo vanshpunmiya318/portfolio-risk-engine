@@ -29,7 +29,11 @@ export async function apiFetch(path: string, options: RequestInit = {}) {
     ? AbortSignal.any([sessionSignal, options.signal]) : sessionSignal ?? options.signal;
   const context = (!options.method || options.method === "GET") && /^\/api\/portfolios?\/(?!mutations(?:\/|$))/.test(path) ? financialContext : null;
   const headers = context ? new Headers(options.headers) : options.headers;
-  if (context && headers instanceof Headers) headers.set('X-RiskEngine-Database-Context', context);
+  if (context && headers instanceof Headers) {
+    const bound = headers.get('X-RiskEngine-Database-Context');
+    if (bound !== null && bound !== context) throw new Error('The portfolio database context changed.');
+    headers.set('X-RiskEngine-Database-Context', context);
+  }
   const response = await fetch(path, { ...options, headers, signal, credentials: 'same-origin' });
   if (context && (financialContext !== context || response.headers.get('X-RiskEngine-Context-Changed') === '1')) {
     if (financialContext === context) invalidateLocalSession();

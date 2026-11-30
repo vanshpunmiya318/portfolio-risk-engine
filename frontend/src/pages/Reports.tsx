@@ -1,8 +1,9 @@
 import { TableScroll } from '../components/TableScroll';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { onSessionLost } from '../api/localSession';
+import { onCashArtifactsInvalidated } from '../api/cashFlows';
 import type { ReactNode } from 'react';
-import { createMarkdownLoader, createReportLoader, draftQuery, hasDraftChanges, initialReportDraft, ReportRequestError } from '../api/reports';
+import { createMarkdownLoader, createReportLoader, draftQuery, hasDraftChanges, initialReportDraft, ReportRequestError, ReportRevisionError } from '../api/reports';
 import type { MetricValue, ReportAmount, ReportArtifact, ReportQuery, ReportResponse } from '../api/reports';
 import type { Coverage } from '../api/performance';
 import { QuantityValue } from '../components/QuantityValue';
@@ -189,8 +190,10 @@ export function ReportContent({ data }: { data: ReportResponse }) {
 
 type State = { status: 'loading' } | { status: 'error'; message: string; details: string[] } | { status: 'ready'; revision?: string; artifact: ReportArtifact };
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'Unable to retrieve report.';
-export function Reports({ portfolioId = 1, portfolioRevision, directoryTrusted = true }: {
-  portfolioId?: number; portfolioRevision?: string; directoryTrusted?: boolean;
+export function Reports({ portfolioId = 1, portfolioRevision, directoryTrusted = true, cashRevision,
+  revisionUnavailable, refreshRevision }: {
+  portfolioId?: number; portfolioRevision?: string; directoryTrusted?: boolean; cashRevision?: string | null;
+  revisionUnavailable?: boolean; refreshRevision?: () => void;
 }) {
   const [draft, setDraft] = useState({ ...initialReportDraft });
   const [applied, setApplied] = useState<ReportQuery>(() => draftQuery(initialReportDraft));
@@ -200,17 +203,29 @@ export function Reports({ portfolioId = 1, portfolioRevision, directoryTrusted =
   const [jsonError, setJsonError] = useState('');
   const loaders = useRef<{ preview: ReturnType<typeof createReportLoader>; markdown: ReturnType<typeof createMarkdownLoader> } | null>(null);
   if (!loaders.current) loaders.current = { preview: createReportLoader(), markdown: createMarkdownLoader() };
-  const artifact = directoryTrusted && state.status === 'ready' && state.revision === portfolioRevision && state.artifact.id === portfolioId && JSON.stringify(state.artifact.query) === JSON.stringify(applied) ? state.artifact : null;
+  const revisions = cashRevision !== undefined;
+  const artifact = directoryTrusted && state.status === 'ready' && state.revision === portfolioRevision && state.artifact.id === portfolioId &&
+    (!revisions || (cashRevision !== null && state.artifact.cashRevision === cashRevision)) &&
+    JSON.stringify(state.artifact.query) === JSON.stringify(applied) ? state.artifact : null;
   const activeArtifact = useRef<ReportArtifact | null>(null); activeArtifact.current = artifact;
   useLayoutEffect(() => {
     const requests = loaders.current!;
     setState({ status: 'loading' }); setMarkdown({ status: 'idle' }); setJsonError('');
     if (!directoryTrusted) return;
-    void requests.preview.load({ id: portfolioId, query: applied }, result => setState({ status: 'ready', revision: portfolioRevision, artifact: result }), error => setState({ status: 'error', message: errorMessage(error), details: error instanceof ReportRequestError ? error.details : [] }));
+    if (revisions && !cashRevision) {
+      if (revisionUnavailable) setState({ status: 'error', message: 'Unable to verify the current cash records. Refresh before downloading.', details: [] });
+      return;
+    }
+    void requests.preview.load({ id: portfolioId, query: applied, revisions }, result => {
+      if (revisions && result.cashRevision !== cashRevision) {
+        setState({ status: 'error', message: new ReportRevisionError().message, details: [] });
+      } else setState({ status: 'ready', revision: portfolioRevision, artifact: result });
+    }, error => setState({ status: 'error', message: errorMessage(error), details: error instanceof ReportRequestError ? error.details : [] }));
     const cancel = () => { requests.preview.cancel(); requests.markdown.cancel(); };
     const unsubscribe = onSessionLost(() => { activeArtifact.current = null; cancel(); });
-    return () => { activeArtifact.current = null; unsubscribe(); cancel(); };
-  }, [portfolioId, portfolioRevision, directoryTrusted, applied, attempt]);
+    const unsubscribeCash = onCashArtifactsInvalidated(portfolioId, () => { activeArtifact.current = null; cancel(); });
+    return () => { activeArtifact.current = null; unsubscribe(); unsubscribeCash(); cancel(); };
+  }, [portfolioId, portfolioRevision, directoryTrusted, cashRevision, revisions, revisionUnavailable, applied, attempt]);
   function invalidate() { loaders.current!.preview.cancel(); loaders.current!.markdown.cancel(); activeArtifact.current = null; setState({ status: 'loading' }); setMarkdown({ status: 'idle' }); setJsonError(''); }
   function apply() {
     try { const query = draftQuery(draft); setValidation(''); invalidate(); setApplied(query); }
@@ -228,7 +243,13 @@ export function Reports({ portfolioId = 1, portfolioRevision, directoryTrusted =
       if (activeArtifact.current !== current) return;
       try { saveDownload(new Blob([result.text], { type: 'text/markdown;charset=utf-8' }), result.filename); setMarkdown({ status: 'idle' }); }
       catch (error) { setMarkdown({ status: 'error', message: errorMessage(error) }); }
-    }, error => { if (activeArtifact.current === current) setMarkdown({ status: 'error', message: [errorMessage(error), ...(error instanceof ReportRequestError ? error.details : [])].join(' ')}); });
+    }, error => {
+      if (activeArtifact.current !== current) return;
+      if (error instanceof ReportRevisionError) {
+        invalidate();
+        setState({ status: 'error', message: error.message, details: [] });
+      } else setMarkdown({ status: 'error', message: [errorMessage(error), ...(error instanceof ReportRequestError ? error.details : [])].join(' ') });
+    });
   }
   const field = (name: keyof typeof draft, value: string) => setDraft(current => ({ ...current, [name]: value }));
   return <>
@@ -246,14 +267,14 @@ export function Reports({ portfolioId = 1, portfolioRevision, directoryTrusted =
     </form>
     <section aria-label="Report preview" aria-busy={state.status === 'loading' || (state.status === 'ready' && !artifact)}>
       {(state.status === 'loading' || (state.status === 'ready' && !artifact)) && <div className="summary-state" role="status"><h2>Loading report…</h2><p>Preparing the validated financial sections. Full history may take a few seconds.</p></div>}
-      {state.status === 'error' && <div className="summary-state" role="alert"><h2>Unable to load report</h2><p>{state.message}</p><ul>{state.details.map((item, i) => <li key={i}>{item}</li>)}</ul><button className="summary-button" onClick={() => { invalidate(); setAttempt(n => n + 1); }}>Try again</button></div>}
+      {state.status === 'error' && <div className="summary-state" role="alert"><h2>Unable to load report</h2><p>{state.message}</p><ul>{state.details.map((item, i) => <li key={i}>{item}</li>)}</ul><button className="summary-button" onClick={() => { invalidate(); refreshRevision?.(); setAttempt(n => n + 1); }}>Refresh report preview</button></div>}
       {artifact && <ReportContent data={artifact.report} />}
     </section>
     <section id="report-downloads" className="holdings-panel report-downloads report-section" tabIndex={-1} aria-label="Report downloads"><h2>Take the report with you</h2>
       <p className="valuation-note">Applied selection: {applied.start_date ?? 'Automatic history start'} – {applied.end_date ?? 'Automatic history end'} · {applied.benchmark} · {formatWeight(applied.confidence)} confidence.</p>
       <div className="report-actions"><button className="summary-button" disabled={!artifact} onClick={downloadJson}>Download preview JSON</button>
         <button className="summary-button" disabled={!artifact || markdown.status === 'loading'} onClick={downloadMarkdown}>{markdown.status === 'loading' ? 'Generating fresh Markdown…' : 'Generate fresh Markdown'}</button></div>
-      <p className="valuation-note">JSON saves this preview exactly, without another request. Markdown is generated afresh from the applied parameters and may differ if stored data or automatic date boundaries change.</p>
+      <p className="valuation-note">JSON saves this preview exactly. Markdown is generated for the same report revision and applied parameters. If records change, refresh the preview before downloading.</p>
       {markdown.status === 'loading' && <p role="status" className="valuation-note">Generating a fresh Markdown report. Preview JSON remains available.</p>}
       {markdown.status === 'error' && <p role="alert" className="filter-error">{markdown.message} The preview and JSON download remain available. Use Generate fresh Markdown to retry.</p>}
       {jsonError && <p role="alert" className="filter-error">{jsonError}</p>}

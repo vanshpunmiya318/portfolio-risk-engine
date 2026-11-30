@@ -366,12 +366,19 @@ process internals remain outside the boundary.
 
 #### Internal durable receipt foundation
 
-Managed v2 has a private receipt executor and reusable protected HTTP helpers exercised through
-disposable test commands. Future route handlers bind a server-defined command and a validated
+Managed v2 has a private receipt executor and reusable protected HTTP helpers.
+The cash-flow routes bind a server-defined command and a validated
 portfolio scope. They check the session, exact Origin and request proof for writes, and recheck
 the session and physical database context inside the reserved transaction. Local authorization
 covers the startup-selected database and provides no independent per-user portfolio tenancy.
-Production has no durable command or receipt-status endpoints and no financial entry workflow.
+The protected production API supports deposits, withdrawals, and cash receipt lookup.
+In React, open **Transactions** and choose **Record cash movement**. The cash
+summary shows recorded cash including trade costs and proceeds, alongside net
+external contributions through the displayed UTC cutoff. It can be available
+without market prices. Confirm each deposit or withdrawal after reviewing the
+portfolio, amount, currency and date. For recovery, supported currencies, and
+disposable Windows verification, see the
+[cash-flow workflow and integration contract](docs/cash-flow-api.md).
 
 An operation is bound to a database identity, active write epoch and nonzero 16-byte
 client operation ID. Within that scope the executor permits at most one committed effect
@@ -414,7 +421,7 @@ behavior within the supported filesystem and maintenance model.
 | Writer | Changes | Managed v2 policy |
 | --- | --- | --- |
 | Protected portfolio API | Portfolio creation and name changes | Supported through the narrow grant and process-local one-use tickets on v1 and v2 |
-| Internal durable executor | Append-only financial ledger effects from fixed server commands | v2 only. Production exposes no financial commands |
+| Protected cash-flow API | Append-only deposits and withdrawals using fixed durable commands | Writable v2 only, with USD or EUR portfolio currency |
 | Legacy database helpers and opt-in Streamlit transaction form | Ledger writes, portfolio or instrument metadata, and price insertion | v0/v1 only. Streamlit analytics remain readable |
 | Yahoo and Tiingo ingestion, and `scripts/update_market_prices.py` | Instrument metadata and prices. Tiingo also writes corporate actions and coverage | v0/v1 only. A validated v2 market-data and corporate-action writer policy is a future dependency |
 | Demo and historical builders, and legacy schema initialization | Schema, portfolio and instrument metadata, ledger and prices, and ingestion where used | Legacy targets only. Builders refuse existing destination databases |

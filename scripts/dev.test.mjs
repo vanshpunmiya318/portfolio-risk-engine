@@ -166,8 +166,8 @@ if timeout_mode := os.environ.get("LAUNCHER_TEST_TIMEOUT"):
   await close(spare);
   const lock = join(project, 'tmp', 'portfolio-risk-dev.lock');
 
-  function start(db, extraEnv = {}) {
-    const child = spawn('cmd.exe', ['/d', '/c', 'dev.cmd'], {
+  function start(db, extraEnv = {}, direct = false) {
+    const child = spawn(direct ? process.execPath : 'cmd.exe', direct ? ['scripts/dev.mjs'] : ['/d', '/c', 'dev.cmd'], {
       cwd: project, windowsHide: true, stdio: 'pipe',
       env: { ...env, RISKENGINE_DB: db, RISKENGINE_API_PORT: String(apiPort),
         RISKENGINE_VITE_PORT: String(vitePort), VITE_PORTFOLIO_ID: '999', ...extraEnv },
@@ -219,7 +219,7 @@ if timeout_mode := os.environ.get("LAUNCHER_TEST_TIMEOUT"):
     });
   }
 
-  async function startsAndStops(file, extraEnv, expectedMode) {
+  async function startsAndStops(file, extraEnv, expectedMode, beforeStop) {
     const run = start(file, extraEnv);
     await waitFor(() => run.output.includes('Ready: http') || run.closed, run);
     assert.match(run.output, /Ready: http/, run.output);
@@ -234,9 +234,62 @@ if timeout_mode := os.environ.get("LAUNCHER_TEST_TIMEOUT"):
       assert.equal(response.status, 200);
       await response.arrayBuffer();
     }
-    run.child.stdin.end('stop\n');
+    if (beforeStop) await beforeStop(run);
+    else run.child.stdin.end('stop\n');
     await stopped(run, 0);
   }
+
+  async function rejectsExistingLock(contents) {
+    const run = start(healthy);
+    await waitFor(() => run.closed, run);
+    assert.equal(run.code, 1, run.output);
+    assert.match(run.output, /Its ownership has not been verified/);
+    assert.match(run.output, /This invocation started no development servers/);
+    assert.doesNotMatch(run.output, /Ready: http/);
+    assert.equal(readFileSync(lock, 'utf8'), contents);
+  }
+
+  await t.test('concurrent startup preserves the active lock and stdin EOF cleans up', async () => {
+    await startsAndStops(healthy, {}, undefined, async run => {
+      await rejectsExistingLock(readFileSync(lock, 'utf8'));
+      assert.equal(await canConnect(apiPort), true);
+      assert.equal(await canConnect(vitePort), true);
+      run.child.stdin.end();
+    });
+  });
+
+  await t.test('exited and ambiguous owners require manual inspection', async () => {
+    const owner = spawn(process.execPath, ['-e', ''], { windowsHide: true });
+    await new Promise((resolve, reject) => {
+      owner.once('error', reject);
+      owner.once('close', resolve);
+    });
+    mkdirSync(join(project, 'tmp'), { recursive: true });
+    for (const contents of [String(owner.pid), String(process.pid), '']) {
+      writeFileSync(lock, contents, { flag: 'wx' });
+      try {
+        await rejectsExistingLock(contents);
+        assert.equal(await canConnect(apiPort), false);
+        assert.equal(await canConnect(vitePort), false);
+      } finally {
+        rmSync(lock);
+      }
+    }
+  });
+
+  await t.test('forced supervisor exit leaves the lock and releases both listeners', async () => {
+    const run = start(healthy, {}, true);
+    await waitFor(() => run.output.includes('Ready: http') || run.closed, run);
+    assert.match(run.output, /Ready: http/, run.output);
+    assert.equal(readFileSync(lock, 'utf8'), String(run.child.pid));
+    assert.equal(run.child.kill(), true);
+    await waitFor(() => run.closed, run);
+    assert.equal(await canConnect(apiPort), false);
+    assert.equal(await canConnect(vitePort), false);
+    await rejectsExistingLock(String(run.child.pid));
+    rmSync(lock);
+    await startsAndStops(healthy);
+  });
 
   await t.test('healthy historical database starts and shuts down cleanly', async () => {
     await startsAndStops(undefined, {}, 'historical');

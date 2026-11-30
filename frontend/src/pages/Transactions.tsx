@@ -1,5 +1,6 @@
 import { TableScroll } from '../components/TableScroll';
-import { useEffect, useRef, useState } from 'react';
+import { CashEntry } from '../components/CashEntry';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { createTransactionsLoader, TransactionsRequestError } from '../api/transactions';
 import type { TransactionsResponse, HistoryIssue } from '../api/transactions';
 
@@ -32,13 +33,14 @@ export function Transactions({ portfolioId = 1, portfolioRevision }: { portfolio
   const [attempt, setAttempt] = useState(0);
   const loader = useRef<ReturnType<typeof createTransactionsLoader> | null>(null);
   if (!loader.current) loader.current = createTransactionsLoader();
-  useEffect(() => {
+  useLayoutEffect(() => {
     const requests = loader.current!; setState({ status: 'loading' });
     void requests.load(portfolioId, data => setState({ status: 'ready', data }), error => setState({ status: 'error', message: error instanceof Error ? error.message : 'Unable to load transactions.', details: error instanceof TransactionsRequestError ? error.details : [] }));
     return () => requests.cancel();
   }, [portfolioId, portfolioRevision, attempt]);
   return <>
-    <section className="page-intro"><p className="eyebrow">Portfolio records</p><h1>Transactions</h1><p className="lede">Read-only security trades and external cash flows.</p></section>
+    <section className="page-intro"><p className="eyebrow">Portfolio records</p><h1>Transactions</h1><p className="lede">Recorded security trades, deposits and withdrawals.</p></section>
+    <CashEntry portfolioId={portfolioId} />
     <section aria-label="Transactions history" aria-busy={state.status === 'loading'}>
       {state.status === 'loading' || (state.status === 'ready' && state.data.portfolio_id !== portfolioId) ? <p className="summary-state" role="status">Loading transaction history…</p> : state.status === 'error' ? <div className="summary-state" role="alert"><h2>Unable to load transaction history</h2><p>{state.message}</p>{state.details.map((detail, i) => <p key={i}>{detail}</p>)}<button className="summary-button" onClick={() => setAttempt(n => n + 1)}>Retry</button></div> : <TransactionsContent data={state.data} />}
     </section>

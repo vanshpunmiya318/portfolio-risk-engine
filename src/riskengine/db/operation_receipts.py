@@ -74,6 +74,9 @@ class CommandDefinition:
     kind: str
     table: Literal["cash_flows", "transactions"]
     fields: tuple[tuple[str, FieldKind], ...]
+    bind_values: Callable | None = None
+    validate_before: Callable | None = None
+    validate_after: Callable | None = None
 
     def __post_init__(self):
         if not _NAME.fullmatch(self.kind) or self.table not in _LEDGER_COLUMNS:
@@ -143,13 +146,21 @@ class DurableExecutor:
         operation_id = _operation_id(operation_id)
         if type(expected) is not DatabaseMetadata or type(command) is not CommandDefinition:
             raise ValueError("Expected a database context and trusted command definition.")
-        fingerprint, parameters = command._canonicalize(portfolio_id, values)
+        _portfolio_id(portfolio_id)
+        bind_values = command.bind_values
+        bound = command._canonicalize(portfolio_id, values) if bind_values is None else None
         key = (expected.active_write_epoch, operation_id)
 
         def operation(tx: Transaction):
             if self._reauthorize is not None:
                 self._reauthorize()
             _require_scope(tx.execute, expected, portfolio_id, "operation")
+            select = tx._select_for_receipts
+            if bind_values is not None:
+                derived = bind_values(select, portfolio_id, values)
+                fingerprint, parameters = command._canonicalize(portfolio_id, derived)
+            else:
+                fingerprint, parameters = bound
             rows = tx.execute(
                 "SELECT fingerprint, fingerprint_version, operation_kind, portfolio_id, effect_id "
                 "FROM operation_receipts WHERE write_epoch = ? AND operation_id = ?", key,
@@ -159,9 +170,14 @@ class DurableExecutor:
                 if rows[0][:4] != signature:
                     raise TransactionError("operation_conflict", "operation", "unknown")
                 return rows[0][-1]
+            baseline = None
+            if command.validate_before is not None:
+                baseline = command.validate_before(select, parameters)
             effect_id = command._apply(tx, parameters)
             if type(effect_id) is not int or not 0 < effect_id <= MAX_ID:
                 raise TransactionError("invalid_effect", "operation", "unknown")
+            if command.validate_after is not None:
+                command.validate_after(select, parameters, baseline)
             tx.execute("INSERT INTO operation_receipts VALUES (?, ?, ?, ?, ?, ?, ?)", (*key, *signature, effect_id))
             return effect_id
 

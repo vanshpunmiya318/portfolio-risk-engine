@@ -52,8 +52,12 @@ class Transaction:
         self._insert_table: str | None = None
         self._portfolio_only = portfolio_only
         self._portfolio_statement = False
+        self._selecting = False
 
     def _authorize_sql(self, action, arg1, arg2, database, trigger):
+        if self._selecting and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+            self._denied_sql = True
+            return sqlite3.SQLITE_DENY
         if self._portfolio_only and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
             if (not self._portfolio_statement or database != "main" or trigger is not None or arg1 != "portfolios"
                     or not (action == sqlite3.SQLITE_INSERT or (action == sqlite3.SQLITE_UPDATE and arg2 == "name"))):
@@ -86,6 +90,16 @@ class Transaction:
         ):
             raise TransactionError("invalid_effect", "operation", "rolled_back")
         return rows[0][0]
+
+    def _select_for_receipts(self, sql: str, parameters: Sequence = ()) -> tuple[tuple, ...]:
+        """Read-only selector for receipt grants, which disable statement caching."""
+        if self._connection is None or get_ident() != self._owner:
+            raise TransactionError("invalid_scope", "operation", "not_started")
+        self._selecting = True
+        try:
+            return self.execute(sql, parameters)
+        finally:
+            self._selecting = False
 
     def execute(
         self, sql: str, parameters: Sequence | Mapping = (),

@@ -1,5 +1,5 @@
 import { TableScroll } from '../components/TableScroll';
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { allocationQuery, AllocationRequestError, createAllocationLoader } from '../api/allocation';
 import type { AllocationIssue, AllocationResponse } from '../api/allocation';
 import { allocationComparison, formatAllocationChange } from '../lib/allocationComparison';
@@ -17,7 +17,7 @@ export function PortfolioAllocation({ portfolioId = 1, portfolioRevision }: { po
   const [applied, setApplied] = useState<{ day?: string }>({}); const [attempt, setAttempt] = useState(0);
   const loader = useRef<ReturnType<typeof createAllocationLoader> | null>(null);
   if (!loader.current) loader.current = createAllocationLoader();
-  useEffect(() => {
+  useLayoutEffect(() => {
     const requests = loader.current!; setState({ status: 'loading' });
     void requests.load(portfolioId, applied.day, data => setState({ status: 'ready', data }), error => setState({ status: 'error', message: error instanceof Error ? error.message : 'Unable to load allocation.', details: error instanceof AllocationRequestError ? error.details : [] }));
     return () => requests.cancel();

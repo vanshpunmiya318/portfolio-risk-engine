@@ -18,6 +18,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import Message, Receive, Scope, Send
 
 from riskengine.api.analysis_models import PerformanceResponse, RiskResponse
+from riskengine.api.cash_flows import cash_error, cash_revision, revision_digest, router as cash_router
 from riskengine.api.allocation_models import AllocationResponse
 from riskengine.api.transaction_models import TransactionsResponse
 from riskengine.risk.transaction_history import HistoryDataConflict, get_transactions_history
@@ -42,7 +43,8 @@ from riskengine.risk.holdings_service import (
     get_holdings_summary, PortfolioNotFound, HoldingsInputError, HoldingsDataConflict,
 )
 
-from riskengine.db.application_writes import ApplicationWriteError, ApplicationWrites
+from riskengine.db.application_writes import ApplicationWriteError, ApplicationWrites, require_no_rollback_sidecar
+from riskengine.db.lifecycle import RECEIPT_SCHEMA_VERSION, SCHEMA_VERSION
 from riskengine.db.operation_receipts import DurableExecutor
 from riskengine.db.application_transactions import TransactionError, TransactionExecutor
 from riskengine.db.connection import get_read_only_connection
@@ -87,6 +89,7 @@ async def lifespan(application: FastAPI):
     previous_access = getattr(application.state, "local_access", None)
     previous_transactions = getattr(application.state, "database_transactions", None)
     previous_durable_executor = getattr(application.state, "durable_executor", None)
+    previous_probe = getattr(application.state, "probe_cash_writes", None)
     access = load_local_access()
     selection = select_database()
     with application_database_ownership(selection.path):
@@ -97,6 +100,19 @@ async def lifespan(application: FastAPI):
             data_root=os.environ.get("RISKENGINE_WRITE_DATA_ROOT"),
         )
         application.state.database_transactions = TransactionExecutor(writes)
+        def probe_cash_writes(identity, version):
+            if not writes.managed or writes.denial_reason:
+                return "read_only"
+            if version == SCHEMA_VERSION:
+                writes.probe(identity)
+                return "upgrade_required"
+            if version != RECEIPT_SCHEMA_VERSION:
+                return "read_only"
+            target, _ = writes.probe_receipts(identity)
+            require_no_rollback_sidecar(target)
+            return None
+
+        application.state.probe_cash_writes = probe_cash_writes
         def durable_executor(*, file_identity, reauthorize):
             return DurableExecutor(writes, file_identity=file_identity, reauthorize=reauthorize)
 
@@ -114,6 +130,7 @@ async def lifespan(application: FastAPI):
             application.state.local_access = previous_access
             application.state.database_transactions = previous_transactions
             application.state.durable_executor = previous_durable_executor
+            application.state.probe_cash_writes = previous_probe
 
 
 def database_context(state) -> tuple[str, tuple[int, int]]:
@@ -135,18 +152,27 @@ class PortfolioAPI(FastAPI):
         root_path = scope.get("root_path", "").rstrip("/")
         if root_path and path.startswith(root_path + "/"):
             path = path[len(root_path):]
+        cash_request = path.startswith("/api/portfolios/") and "/cash-flows/" in path + "/"
+        attempt = "not_started" if scope["method"] == "POST" else "unknown" if "/operations/" in path else None
         access = getattr(self.state, "local_access", None)
         if access is None:
-            await deny(503, "Local API is not initialized. Start with dev.cmd.")(scope, receive, send)
+            response = (cash_error(503, "storage_unavailable", attempt) if cash_request
+                        else deny(503, "Local API is not initialized. Start with dev.cmd."))
+            await response(scope, receive, send)
             return
         if access is not False:
             local_request = Request(scope)
             rejection = access.guard(local_request, path)
             if rejection is not None:
+                if cash_request:
+                    status = rejection.status_code
+                    rejection = cash_error(status, "session_required" if status == 401 else "request_denied", attempt)
                 await rejection(scope, receive, send)
                 return
         elif scope["method"] not in {"GET", "HEAD"}:
-            await deny(403, "Legacy API mode is read-only.")(scope, receive, send)
+            response = (cash_error(403, "read_only", attempt) if cash_request
+                        else deny(403, "Legacy API mode is read-only."))
+            await response(scope, receive, send)
             return
         expected_context = Request(scope).headers.get("x-riskengine-database-context")
         verify_context = bool(expected_context and path.startswith(("/api/portfolio/", "/api/portfolios/")))
@@ -156,7 +182,8 @@ class PortfolioAPI(FastAPI):
             except OSError:
                 valid_context = False
             if not valid_context:
-                response = deny(409, "The portfolio database context changed. Reload the workspace.")
+                response = (cash_error(409, "stale_context", attempt) if cash_request
+                            else deny(409, "The portfolio database context changed. Reload the workspace."))
                 response.headers["X-RiskEngine-Context-Changed"] = "1"
                 await response(scope, receive, send)
                 return
@@ -180,7 +207,8 @@ class PortfolioAPI(FastAPI):
                     valid_context = False
                 if not valid_context:
                     replaced_response = True
-                    response = deny(409, "The portfolio database context changed. Reload the workspace.")
+                    response = (cash_error(409, "stale_context", "unknown" if attempt is not None else None) if cash_request
+                                else deny(409, "The portfolio database context changed. Reload the workspace."))
                     response.headers["X-RiskEngine-Context-Changed"] = "1"
                     await response(scope, receive, send)
                     return
@@ -199,6 +227,7 @@ app = PortfolioAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.include_router(cash_router)
 
 
 @app.get(SESSION_PATH)
@@ -353,13 +382,18 @@ def rename_managed_portfolio(
 @app.get("/api/portfolios/{portfolio_id}/report", response_model=ReportResponse)
 def portfolio_report(
     request: Request,
+    response: Response,
     portfolio_id: Annotated[int, ApiPath(gt=0, le=9223372036854775807)],
     start_date: Annotated[str | None, Query(pattern=r"^\d{4}-\d{2}-\d{2}$")] = None,
     end_date: Annotated[str | None, Query(pattern=r"^\d{4}-\d{2}-\d{2}$")] = None,
     benchmark: Annotated[str, Query(min_length=1)] = "SPY",
     confidence: Annotated[float, Query(gt=0, lt=1, allow_inf_nan=False)] = 0.95,
+    revisions: Annotated[Literal["1"] | None, Header(alias="X-RiskEngine-Report-Revisions")] = None,
 ):
-    return _compose_report(request, portfolio_id, start_date, end_date, benchmark, confidence)
+    report, headers = _compose_report(request, portfolio_id, start_date, end_date, benchmark, confidence,
+                                      with_revision=revisions == "1")
+    response.headers.update(headers)
+    return report
 
 
 @app.get("/api/portfolios/{portfolio_id}/report/export")
@@ -371,24 +405,41 @@ def export_portfolio_report(
     end_date: Annotated[str | None, Query(pattern=r"^\d{4}-\d{2}-\d{2}$")] = None,
     benchmark: Annotated[str, Query(min_length=1)] = "SPY",
     confidence: Annotated[float, Query(gt=0, lt=1, allow_inf_nan=False)] = 0.95,
+    revisions: Annotated[Literal["1"] | None, Header(alias="X-RiskEngine-Report-Revisions")] = None,
+    expected_revision: Annotated[str | None, Header(alias="X-RiskEngine-Expected-Report-Revision",
+                                                     pattern=r"^[a-f0-9]{64}$")] = None,
 ):
-    report = _compose_report(request, portfolio_id, start_date, end_date, benchmark, confidence)
+    report, headers = _compose_report(request, portfolio_id, start_date, end_date, benchmark, confidence,
+                                      with_revision=revisions == "1" or expected_revision is not None)
+    if expected_revision is not None and headers["X-RiskEngine-Report-Revision"] != expected_revision:
+        raise HTTPException(409, detail={"reason": "report_revision_mismatch"})
     content = report_json(report) if format == "json" else report_markdown(report)
+    headers["Content-Disposition"] = f'attachment; filename="{report_filename(report, format)}"'
     return Response(content=content,
                     media_type="application/json" if format == "json" else "text/markdown",
-                    headers={"Content-Disposition": f'attachment; filename="{report_filename(report, format)}"'})
+                    headers=headers)
 
 
-def _compose_report(request, portfolio_id, start_date, end_date, benchmark, confidence):
+def _compose_report(request, portfolio_id, start_date, end_date, benchmark, confidence, *, with_revision=False):
     """Shared validation/error mapping and single snapshot, without internal HTTP."""
     try:
         validate_risk_request(start_date, end_date, benchmark, confidence)
         db_path = request.app.state.database.path
         if not db_path.is_file():
             raise HTTPException(status_code=404, detail="Portfolio database not found")
+        if with_revision:
+            context, identity = database_context(request.app.state)
         with closing(get_connection(db_path, read_only=True)) as connection:
             connection.execute("BEGIN")
-            return get_report_response(connection, portfolio_id, start_date, end_date, benchmark, confidence)
+            report = get_report_response(connection, portfolio_id, start_date, end_date, benchmark, confidence)
+            if not with_revision:
+                return report, {}
+            revision = cash_revision(connection, portfolio_id, context, identity)
+            if database_context(request.app.state) != (context, identity):
+                raise HTTPException(409, detail={"reason": "report_revision_mismatch"})
+            artifact = revision_digest("report-v1", revision, portfolio_id, start_date, end_date, benchmark,
+                                       confidence, report_json(report))
+            return report, {"X-RiskEngine-Cash-Revision": revision, "X-RiskEngine-Report-Revision": artifact}
     except (AnalysisPortfolioNotFound, PortfolioNotFound) as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except (AnalysisInputError, HoldingsInputError) as error:
@@ -397,6 +448,8 @@ def _compose_report(request, portfolio_id, start_date, end_date, benchmark, conf
         raise HTTPException(status_code=409, detail=jsonable_encoder([asdict(issue) for issue in error.issues])) from error
     except HoldingsDataConflict as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except (OSError, sqlite3.Error) as error:
+        raise HTTPException(503, detail={"reason": "storage_unavailable"}) from error
 
 
 @app.get("/health")

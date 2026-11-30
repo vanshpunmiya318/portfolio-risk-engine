@@ -171,6 +171,12 @@ test('rendered content exposes incomplete valuation, foreign price currency and 
     assert.match(complete, /role="region" tabindex="0"/);
     const empty = fixture(); empty.holdings = []; empty.totals.holding_count = 0;
     assert.match(renderToStaticMarkup(createElement(HoldingsContent, { data: empty, retry() {} })), /No open holdings/);
+    empty.effective_valuation_date = null;
+    empty.warnings = [{ code: 'no_open_positions', ticker: null,
+      message: 'Portfolio has no transactions or market prices; no valuation date is available.' }];
+    const cashOnly = renderToStaticMarkup(createElement(HoldingsContent, { data: empty, retry() {} }));
+    assert.match(cashOnly, /Check Transactions for recorded cash movements/);
+    assert.doesNotMatch(cashOnly, /Portfolio has no transactions/);
   } finally { await server.close(); }
 });
 

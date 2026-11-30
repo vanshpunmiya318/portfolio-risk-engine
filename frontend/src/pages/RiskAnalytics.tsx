@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { createRiskLoader, riskQuery, RiskRequestError } from '../api/risk';
 import type { RiskResponse, RiskQuery, RiskMetrics } from '../api/risk';
 import type { MetricValue } from '../api/performance';
@@ -23,7 +23,7 @@ export function RiskAnalytics({ portfolioId = 1, portfolioRevision }: { portfoli
   const [applied, setApplied] = useState<RiskQuery>({ confidence: .95 }); const [attempt, setAttempt] = useState(0);
   const loader = useRef<ReturnType<typeof createRiskLoader> | null>(null);
   if (!loader.current) loader.current = createRiskLoader();
-  useEffect(() => {
+  useLayoutEffect(() => {
     const requests = loader.current!; setState({ status: 'loading' });
     void requests.load(portfolioId, applied, data => setState({ status: 'ready', data }), error => setState({ status: 'error',
       message: error instanceof Error ? error.message : 'Unable to retrieve risk analysis.', details: error instanceof RiskRequestError ? error.details : [] }));

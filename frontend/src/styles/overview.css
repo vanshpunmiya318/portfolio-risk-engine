@@ -23,3 +23,28 @@
   .summary-metrics { grid-template-columns: minmax(0, 1fr); }
   .summary-heading { flex-direction: column; align-items: flex-start; }
 }
+
+.cash-entry, .cash-summary, .cash-notice { margin-block: var(--space-4); }
+.cash-entry, .cash-notice { overflow-wrap: anywhere; }
+.cash-form fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  align-items: end;
+  gap: var(--space-4);
+  margin-block-end: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--color-border);
+  min-inline-size: 0;
+}
+.cash-form label { display: grid; gap: var(--space-2); min-inline-size: 0; }
+.cash-form input, .cash-form select {
+  inline-size: 100%;
+  min-inline-size: 0;
+  padding: var(--space-2);
+  color: inherit;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  font: inherit;
+}
+.cash-form .filter-error { grid-column: 1 / -1; }
+.cash-notice p + p, .cash-review p { margin-block: var(--space-2); }

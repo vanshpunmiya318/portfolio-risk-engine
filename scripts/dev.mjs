@@ -147,7 +147,9 @@ async function run() {
         }
       }
       if (cleanupFailed) console.error('Before removing tmp\\portfolio-risk-dev.lock, confirm that the launcher and its backend and frontend processes have exited and the configured ports are free.');
-      console.log(cleanupFailed ? 'Development shutdown needs manual inspection.' : 'Development servers stopped.');
+      if (cleanupFailed) console.log('Development shutdown needs manual inspection.');
+      else if (lockOwned) console.log('Development servers stopped.');
+      else console.log('This invocation started no development servers.');
       process.exit(cleanupFailed ? 1 : code);
     })();
     return shutdown;
@@ -184,7 +186,10 @@ async function run() {
     mkdirSync(dirname(lock), { recursive: true });
     let handle;
     try { handle = openSync(lock, 'wx'); }
-    catch { throw new Error('A dev runner lock exists at tmp\\portfolio-risk-dev.lock. Another runner may be active. Before removing the lock, confirm the prior launcher and its backend and frontend processes have exited and both configured ports are free.'); }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw new Error(`Could not acquire tmp\\portfolio-risk-dev.lock (${error.code ?? 'unknown error'}). Check access to the repository tmp directory.`);
+      throw new Error(`A dev runner lock exists at tmp\\portfolio-risk-dev.lock. Its ownership has not been verified. Stop the existing launcher with stop or Ctrl+C if it is still running. Before removing the lock, confirm the prior launcher and its backend and frontend processes have exited and ports ${apiPort} and ${vitePort} are free. A PID or free ports alone cannot establish ownership.`);
+    }
     lockOwned = true;
     try { writeFileSync(handle, String(process.pid)); }
     finally { closeSync(handle); }

@@ -270,7 +270,7 @@ test('dates, fresh-download disclosure, provenance and escaped backend text appe
   const shell = renderToStaticMarkup(createElement(page.Reports));
   assert.ok(shell.includes('Blank dates use automatic history boundaries'));
   assert.ok(shell.includes('Full history clears draft dates only'));
-  assert.ok(shell.includes('may differ if stored data or automatic date boundaries change'));
+  assert.ok(shell.includes('same report revision and applied parameters'));
   assert.equal((shell.match(/ disabled=""/g) ?? []).length, 2);
 });
 
@@ -396,6 +396,33 @@ test('unavailable and incomplete holdings have different messages from a validat
   assert.ok(html.includes('Holdings unavailable')); assert.ok(!html.includes('No invested holdings.'));
   d.allocation = null; html = renderToStaticMarkup(createElement(page.ReportContent, { data: d }));
   assert.ok(html.includes('Allocation unavailable'));
+});
+
+test('negotiated preview and export bind both revisions and refuse changed artifacts', async () => {
+  const cash = 'a'.repeat(64);
+  const revision = 'b'.repeat(64);
+  const text = JSON.stringify(clone());
+  globalThis.fetch = async (_, options) => {
+    assert.equal(options.headers['X-RiskEngine-Report-Revisions'], '1');
+    return new Response(text, { headers: { 'X-RiskEngine-Cash-Revision': cash, 'X-RiskEngine-Report-Revision': revision } });
+  };
+  const artifact = await api.getPortfolioReport({ id: 1, query, revisions: true }, signal());
+  assert.equal(artifact.jsonText, text);
+  assert.equal(artifact.cashRevision, cash);
+  assert.equal(artifact.reportRevision, revision);
+  globalThis.fetch = async (_, options) => {
+    assert.equal(options.headers['X-RiskEngine-Expected-Report-Revision'], revision);
+    return new Response('# Bound report', { headers: { 'Content-Type': 'text/markdown',
+      'X-RiskEngine-Cash-Revision': cash, 'X-RiskEngine-Report-Revision': revision } });
+  };
+  assert.equal((await api.getReportMarkdown(artifact, signal())).text, '# Bound report');
+  globalThis.fetch = async () => Response.json({ detail: { reason: 'report_revision_mismatch' } }, { status: 409 });
+  await assert.rejects(api.getReportMarkdown(artifact, signal()), api.ReportRevisionError);
+  globalThis.fetch = async () => new Response('# Bad revision', { headers: { 'Content-Type': 'text/markdown',
+    'X-RiskEngine-Cash-Revision': cash, 'X-RiskEngine-Report-Revision': 'c'.repeat(64) } });
+  await assert.rejects(api.getReportMarkdown(artifact, signal()), api.ReportRevisionError);
+  globalThis.fetch = async () => new Response(text);
+  await assert.rejects(api.getPortfolioReport({ id: 1, query, revisions: true }, signal()), api.ReportRevisionError);
 });
 
 test('session loss discards pending report preview and download bodies even if delivery ignores abort', async () => {

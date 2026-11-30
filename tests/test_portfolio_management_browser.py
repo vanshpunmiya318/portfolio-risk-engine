@@ -47,6 +47,10 @@ def wait_until(test, child=None, timeout=20):
     raise AssertionError("Timed out waiting for browser test condition")
 
 
+class NavigationInProgress(Exception):
+    pass
+
+
 @contextmanager
 def browser(tmp_path, backend_port):
     websockets = pytest.importorskip("websockets.sync.client")
@@ -98,6 +102,10 @@ def browser(tmp_path, backend_port):
                     while True:
                         message = json.loads(ws.recv(timeout=20))
                         if message.get("id") == count:
+                            if method == "Runtime.evaluate" and message.get("error") == {
+                                "code": -32000, "message": "Inspected target navigated or closed",
+                            }:
+                                raise NavigationInProgress from None
                             assert "error" not in message, message
                             return message.get("result", {})
 
@@ -164,7 +172,14 @@ def test_browser_create_switch_rename_reload_and_reconcile(managed, monkeypatch,
         def reload():
             previous = js("performance.timeOrigin")
             cdp("Page.reload")
-            wait(f"performance.timeOrigin !== {previous} && document.readyState === 'complete'")
+
+            def new_document_ready():
+                try:
+                    return js(f"performance.timeOrigin !== {previous} && document.readyState === 'complete'")
+                except NavigationInProgress:
+                    return False
+
+            wait_until(new_document_ready)
 
         def submit(value, *, rename=False):
             form = 'Rename portfolio' if rename else 'Create portfolio'

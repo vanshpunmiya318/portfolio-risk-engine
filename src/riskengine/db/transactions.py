@@ -217,7 +217,7 @@ def validate_transactions(connection, portfolio_id, as_of_date=None):
     return validate_transaction_records(transactions, splits)
 
 
-def validate_transaction_records(transactions, splits):
+def validate_transaction_records(transactions, splits, *, require_finite=False):
     """Validate preselected history with the unchanged split-before-trade fold."""
     if transactions.empty:
         return True
@@ -276,6 +276,8 @@ def validate_transaction_records(transactions, splits):
 
         positions[instrument_id] = current_quantity
 
+        if require_finite and not math.isfinite(current_quantity):
+            raise ValueError("Non-finite position")
         if current_quantity < -1e-9:
             raise ValueError(
                 f"Negative position detected for "
@@ -288,14 +290,7 @@ def validate_transaction_records(transactions, splits):
 
 
 
-def validate_cash_balances(connection, portfolio_id):
-    """Reject cash deficits on any date after backdated changes.
-
-    Same-day transactions and cash flows are netted together because the
-    schema stores dates, not intraday timestamps.
-    """
-    events = connection.execute(
-        """
+DAILY_CASH_EVENTS = """
         SELECT date, SUM(amount) AS change
         FROM (
             SELECT date,
@@ -312,18 +307,32 @@ def validate_cash_balances(connection, portfolio_id):
         )
         GROUP BY date
         ORDER BY date
-        """,
-        (portfolio_id, portfolio_id),
-    ).fetchall()
+        """
 
+
+def validate_cash_balances(connection, portfolio_id):
+    """Reject cash deficits through the complete date-netted ledger."""
+    events = connection.execute(DAILY_CASH_EVENTS, (portfolio_id, portfolio_id)).fetchall()
+    fold_cash_events(events)
+    return True
+
+
+def fold_cash_events(events, *, require_finite=False):
+    """Preserve the existing chronological daily cash fold."""
     cash = 0.0
+    balances = {}
     for event_date, change in events:
+        if require_finite and (change is None or not math.isfinite(change)):
+            raise ArithmeticError("Non-finite daily cash change")
         cash += float(change)
+        if require_finite and not math.isfinite(cash):
+            raise ArithmeticError("Non-finite cumulative cash")
         if cash < -1e-7:
             raise ValueError(
                 f"Negative cash balance on {event_date}: ${cash:,.2f}"
             )
-    return True
+        balances[event_date] = (change, cash)
+    return balances
 
 
 def get_cost_basis(connection, portfolio_id, as_of_date=None):
@@ -567,18 +576,18 @@ def get_net_cash_flows(
     connection,
     portfolio_id,
     as_of_date,
+    *,
+    require_finite=False,
 ):
     result = connection.execute(
         """
-        SELECT COALESCE(
+        SELECT COUNT(*),
             SUM(
                 CASE
                     WHEN flow_type = 'DEPOSIT' THEN amount
                     WHEN flow_type = 'WITHDRAWAL' THEN -amount
                 END
-            ),
-            0
-        )
+            )
         FROM cash_flows
         WHERE portfolio_id = ?
           AND date <= ?
@@ -586,7 +595,7 @@ def get_net_cash_flows(
         (portfolio_id, as_of_date),
     ).fetchone()
 
-    return result[0]
+    return _cash_component(result, require_finite)
 
 
 
@@ -602,9 +611,20 @@ def get_cash_balance(
         as_of_date,
     )
 
+    return net_cash_flows + get_net_trade_cash(connection, portfolio_id, as_of_date)
+
+
+def _cash_component(result, require_finite):
+    count, total = result
+    if require_finite and count and (total is None or not math.isfinite(total)):
+        raise ArithmeticError("Indeterminate or non-finite cash component")
+    return total if total is not None else 0
+
+
+def get_net_trade_cash(connection, portfolio_id, as_of_date, *, require_finite=False):
     result = connection.execute(
         """
-        SELECT COALESCE(
+        SELECT COUNT(*),
             SUM(
                 CASE
                     WHEN transaction_type = 'BUY'
@@ -612,9 +632,7 @@ def get_cash_balance(
                     WHEN transaction_type = 'SELL'
                         THEN quantity * price
                 END
-            ),
-            0
-        )
+            )
         FROM transactions
         WHERE portfolio_id = ?
           AND date <= ?
@@ -622,7 +640,7 @@ def get_cash_balance(
         (portfolio_id, as_of_date),
     ).fetchone()
 
-    return net_cash_flows + result[0]
+    return _cash_component(result, require_finite)
 
 
 

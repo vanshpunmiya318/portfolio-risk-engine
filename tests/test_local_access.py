@@ -50,9 +50,9 @@ def database(tmp_path, monkeypatch):
 
 
 @contextmanager
-def serving(monkeypatch, browser_host=BROWSER_HOST):
+def serving(monkeypatch, browser_host=BROWSER_HOST, *, port=0):
     with closing(socket.socket()) as listener:
-        listener.bind(("127.0.0.1", 0))
+        listener.bind(("127.0.0.1", port))
         port = listener.getsockname()[1]
         monkeypatch.setenv("RISKENGINE_API_MODE", "protected")
         monkeypatch.setenv("RISKENGINE_API_PORT", str(port))

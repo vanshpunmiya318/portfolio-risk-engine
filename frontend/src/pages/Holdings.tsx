@@ -1,5 +1,5 @@
 import { TableScroll } from '../components/TableScroll';
-import { useEffect, useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 import { getPortfolioHoldings } from '../api/portfolio';
 import type { HoldingsResponse } from '../api/portfolio';
 import { QuantityValue } from '../components/QuantityValue';
@@ -13,7 +13,7 @@ const priceLabels = { current: 'Exact-date price', carried_forward: 'Earlier pri
 export function Holdings({ portfolioId = 1, portfolioRevision }: { portfolioId?: number; portfolioRevision?: string }) {
   const [state, setState] = useState<State>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const controller = new AbortController();
     setState({ status: 'loading' });
     getPortfolioHoldings(portfolioId, controller.signal).then((data) => {
@@ -57,7 +57,10 @@ export function HoldingsContent({ data, retry }: { data: HoldingsResponse; retry
       <p>Some positions cannot be valued. Portfolio totals and weights may be unavailable; unavailable amounts are never treated as zero.</p></div>}
     {data.warnings.length > 0 && <section className="quality-warnings" aria-label="API data-quality warnings"><h3>Data-quality notes</h3>
       <ul>{data.warnings.map((warning, index) => <li key={`${warning.code}-${warning.ticker}-${index}`}>
-        {warning.ticker && <strong>{warning.ticker}: </strong>}{warning.message} <span className="warning-code">({warning.code})</span></li>)}</ul></section>}
+        {warning.ticker && <strong>{warning.ticker}: </strong>}
+        {warning.code === 'no_open_positions' && date === null && !warning.ticker
+          ? 'No historical valuation date is available from investment trades or market prices. Check Transactions for recorded cash movements.'
+          : warning.message} <span className="warning-code">({warning.code})</span></li>)}</ul></section>}
     <dl className="summary-metrics holdings-metrics">{metrics.map((metric) => <div key={metric.label} className="summary-metric">
       <dt>{metric.label}</dt><dd className={metric.className}>{metric.value}</dd><dd className="metric-note">{metric.note}</dd></div>)}</dl>
     {data.holdings.length === 0 ? <div className="summary-state holdings-empty" role="status"><h2>No open holdings</h2>

@@ -9,6 +9,8 @@ import { Transactions } from './pages/Transactions';
 import { Reports } from './pages/Reports';
 import { PortfolioProvider, usePortfolios } from './PortfolioProvider';
 import { PortfolioControls } from './PortfolioControls';
+import { CashProvider, useCashWorkspace } from './CashProvider';
+import { CashNotice } from './components/CashEntry';
 
 const pages = [
   { path: '/overview', title: 'Overview', Page: Overview },
@@ -21,12 +23,13 @@ const pages = [
 ];
 
 export function App() {
-  return <PortfolioProvider configured={import.meta.env.VITE_PORTFOLIO_ID}><Workspace /></PortfolioProvider>;
+  return <PortfolioProvider configured={import.meta.env.VITE_PORTFOLIO_ID}><CashProvider><Workspace /></CashProvider></PortfolioProvider>;
 }
 
 function Workspace() {
   const location = useLocation();
   const { active, directory, loading, error } = usePortfolios();
+  const cash = useCashWorkspace();
   const title = pages.find((page) => page.path === location.pathname)?.title ?? 'Page not found';
   return (
     <div className="app-shell">
@@ -56,12 +59,14 @@ function Workspace() {
         </header>
         <main id="main-content" tabIndex={-1}>
           <PortfolioControls />
+          <CashNotice />
           <Routes>
             <Route path="/" element={<Navigate to="/overview" replace />} />
             {pages.map(({ path, title: pageTitle, Page }) => <Route key={path} path={path} element={active
               ? <div hidden={!!error}>
                   <Page key={JSON.stringify([directory?.context, active.id])} portfolioId={active.id}
-                    portfolioRevision={active.name} directoryTrusted={!error && !loading} />
+                    portfolioRevision={JSON.stringify([active.name, cash?.revision])} directoryTrusted={!error && !loading}
+                    cashRevision={cash?.revision} revisionUnavailable={cash?.revisionFailed} refreshRevision={cash?.refresh} />
                 </div>
               : <section className="page-intro"><h1>{pageTitle}</h1>
                   {directory && <p>{directory.portfolios.length ? 'Select a portfolio to continue.'

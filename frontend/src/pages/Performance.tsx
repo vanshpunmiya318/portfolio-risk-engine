@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { createPerformanceLoader, PerformanceRequestError, performanceQuery } from '../api/performance';
 import type { Coverage, MetricValue, PerformanceQuery, PerformanceResponse } from '../api/performance';
 import { formatValuationDate, formatWeight } from '../lib/format';
@@ -32,7 +32,7 @@ export function Performance({ portfolioId = 1, portfolioRevision }: { portfolioI
   const [attempt, setAttempt] = useState(0);
   const loader = useRef<ReturnType<typeof createPerformanceLoader> | null>(null);
   if (!loader.current) loader.current = createPerformanceLoader();
-  useEffect(() => {
+  useLayoutEffect(() => {
     const requests = loader.current!;
     setState({ status: 'loading' });
     void requests.load(portfolioId, applied, data => setState({ status: 'ready', data }), error => setState({

@@ -1,4 +1,5 @@
 import { apiFetch } from './localSession.ts';
+import { revisionToken } from './cashFlows.ts';
 
 import { analysisValidation, errorDetails, isAnalysisResponse, isCalendarDate } from './performance';
 import type { AnalysisMessage, AnalysisPeriod, MetricValue, PerformanceResponse } from './performance';
@@ -23,8 +24,9 @@ export interface ReportResponse {
     price_sources: string[]; calendar_provenance: string | null; classification_basis: string; section_dates: string };
 }
 export interface ReportQuery { start_date?: string; end_date?: string; benchmark: string; confidence: number }
-export interface ReportRequest { id: number; query: ReportQuery }
-export interface ReportArtifact { readonly id: number; readonly query: Readonly<ReportQuery>; readonly report: ReportResponse; readonly jsonText: string }
+export interface ReportRequest { id: number; query: ReportQuery; revisions?: boolean }
+export interface ReportArtifact { readonly id: number; readonly query: Readonly<ReportQuery>; readonly report: ReportResponse; readonly jsonText: string;
+  readonly cashRevision?: string; readonly reportRevision?: string }
 export interface MarkdownArtifact { text: string; filename: string }
 export interface ReportDraft { start: string; end: string; benchmark: string; confidence: string }
 export const initialReportDraft: ReportDraft = { start: '', end: '', benchmark: 'SPY', confidence: '.95' };
@@ -101,19 +103,27 @@ export function hasDraftChanges(draft: ReportDraft, query: ReportQuery): boolean
 export class ReportRequestError extends Error {
   constructor(public status: number, public details: string[]) { super(`Report request failed (HTTP ${status}).`); }
 }
+export class ReportRevisionError extends Error {
+  constructor() { super('The report is no longer current. Refresh the preview before downloading.'); }
+}
 async function responseText(response: Response): Promise<string> {
   const content = await response.text();
   if (!response.ok) {
     let body: unknown; try { body = JSON.parse(content); } catch { body = null; }
+    if (response.status === 409 && (body as { detail?: { reason?: string } } | null)?.detail?.reason === 'report_revision_mismatch') {
+      throw new ReportRevisionError();
+    }
     throw new ReportRequestError(response.status, errorDetails(body));
   }
   return content;
 }
-export async function getPortfolioReport({ id, query }: ReportRequest, signal: AbortSignal): Promise<ReportArtifact> {
+export async function getPortfolioReport({ id, query, revisions }: ReportRequest, signal: AbortSignal): Promise<ReportArtifact> {
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Configure a positive integer portfolio ID.');
   const applied = Object.freeze({ ...query });
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (revisions) headers['X-RiskEngine-Report-Revisions'] = '1';
   const response = await apiFetch(`/api/portfolios/${id}/report?${reportQuery(applied)}`, {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]), headers: { Accept: 'application/json' },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]), headers,
   });
   const jsonText = await responseText(response);
   let report: unknown; try { report = JSON.parse(jsonText); } catch { throw new Error('The API returned invalid Report JSON.'); }
@@ -121,14 +131,24 @@ export async function getPortfolioReport({ id, query }: ReportRequest, signal: A
       report.risk.confidence !== applied.confidence || report.period.requested_start_date !== (applied.start_date ?? null) ||
       report.period.requested_end_date !== (applied.end_date ?? null) ||
       report.endpoint.valuation_date !== (applied.end_date ?? report.period.selected_end_date)) throw new Error('The API returned invalid or mismatched Report data.');
+  if (revisions) {
+    const cashRevision = response.headers.get('X-RiskEngine-Cash-Revision');
+    const reportRevision = response.headers.get('X-RiskEngine-Report-Revision');
+    if (!revisionToken(cashRevision) || !revisionToken(reportRevision)) throw new ReportRevisionError();
+    return { id, query: applied, report, jsonText, cashRevision, reportRevision };
+  }
   return { id, query: applied, report, jsonText };
 }
 export async function getReportMarkdown(artifact: ReportArtifact, signal: AbortSignal): Promise<MarkdownArtifact> {
   const params = new URLSearchParams(reportQuery(artifact.query)); params.set('format', 'markdown');
+  const headers: Record<string, string> = { Accept: 'text/markdown' };
+  if (artifact.reportRevision) headers['X-RiskEngine-Expected-Report-Revision'] = artifact.reportRevision;
   const response = await apiFetch(`/api/portfolios/${artifact.id}/report/export?${params}`, {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]), headers: { Accept: 'text/markdown' },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]), headers,
   });
   const content = await responseText(response);
+  if (artifact.reportRevision && (response.headers.get('X-RiskEngine-Report-Revision') !== artifact.reportRevision ||
+      response.headers.get('X-RiskEngine-Cash-Revision') !== artifact.cashRevision)) throw new ReportRevisionError();
   if (response.headers.get('content-type')?.split(';')[0].trim() !== 'text/markdown') throw new Error('The API did not return a Markdown download.');
   const filename = response.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1];
   return { text: content, filename: filename && filename.startsWith(`portfolio-${artifact.id}-report-`) && /^portfolio-\d+-report-(?:auto|\d{4}-\d{2}-\d{2})-to-(?:auto|\d{4}-\d{2}-\d{2})-asof-(?:undated|\d{4}-\d{2}-\d{2})\.md$/.test(filename)

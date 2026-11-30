@@ -43,9 +43,10 @@ The build runs strict TypeScript checking before bundling. Commit the lockfile; 
 
 New managed databases use schema v2. Existing managed v1 and v2 databases both support
 portfolio creation and renaming when protected write access is enabled. Version 2 adds
-internal durable execution support. The frontend has no durable financial entry or receipt
-workflow. For a protected browser walkthrough on disposable databases, follow the
-[Windows verification procedure](../README.md#verify-managed-v2-on-windows).
+durable deposits and withdrawals on Transactions for writable USD and EUR portfolios.
+Cash history and the price-independent cash summary remain available in supported
+read-only modes. The [cash workflow and Windows verification procedure](../docs/cash-flow-api.md)
+cover exact replay, offline upgrade, and revision-bound report downloads.
 
 `dev.cmd` checks both ports before starting, uses strict ports, and refuses a second runner. If either child fails, it stops the other. Normal shutdown requests graceful Uvicorn/Vite closure, with an owned-process-tree termination fallback after five seconds. It never terminates an unrelated server or silently switches ports.
 
@@ -57,7 +58,7 @@ set "RISKENGINE_VITE_PORT=5174"
 dev.cmd
 ```
 
-The launcher updates the in-memory Vite proxy to the configured API port. Ports must be different integers between 1024 and 65535. Clear those environment variables to restore defaults. The launcher creates an ignored lock at `tmp\portfolio-risk-dev.lock` and removes it after confirmed shutdown.
+The launcher updates the in-memory Vite proxy to the configured API port. Ports must be different integers between 1024 and 65535. Clear those environment variables to restore defaults. The launcher creates an ignored lock at `tmp\portfolio-risk-dev.lock` and removes it after confirmed shutdown. Type `stop` or use Ctrl+C and wait for `Development servers stopped.` before closing the terminal. A forced exit can leave the lock behind. Before removing it manually, confirm that the prior launcher and both of its child processes have exited and that the configured ports are free. If ownership is unclear, leave the lock in place. Windows can reuse a PID.
 
 After a crash or a shutdown that requires manual inspection, verify that the launcher and its
 backend and frontend processes have all exited and both configured ports are free before removing

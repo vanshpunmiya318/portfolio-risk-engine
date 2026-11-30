@@ -188,6 +188,10 @@ class ApplicationWrites:
         """Private grant for the receipt engine. Reauthorize each effect statement."""
         return self._connect(identity, _validate_receipt_database, cached_statements=0)
 
+    def probe_receipts(self, identity):
+        """Check receipt write eligibility without opening a writable connection."""
+        return self._probe(identity, _validate_receipt_database)
+
     def _probe_portfolios(self, identity):
         return self._probe(identity, self._validate_portfolios)
 
@@ -238,8 +242,13 @@ class ApplicationWrites:
 
 
 def _validate_receipt_database(connection: sqlite3.Connection) -> None:
-    if connection.execute("PRAGMA user_version").fetchone() != (RECEIPT_SCHEMA_VERSION,):
+    version, = connection.execute("PRAGMA user_version").fetchone()
+    if version == 0:
+        raise ApplicationWriteError("legacy_schema")
+    if version == SCHEMA_VERSION:
         raise ApplicationWriteError("schema_version")
+    if version != RECEIPT_SCHEMA_VERSION:
+        raise ApplicationWriteError("incompatible_schema")
     try:
         _validate(connection)
     except DatabaseLifecycleError as error:
