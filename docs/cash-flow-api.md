@@ -1,7 +1,7 @@
 # Cash-flow API and Phase 2.7C integration
 
 The production API records append-only deposits and withdrawals with the existing
-managed v2 durable receipt executor. In React, open Transactions and choose
+managed V2/V3 durable receipt executor. In React, open Transactions and choose
 **Record cash movement**. The flow is append-only. Trade entry, editing,
 reversals, corrections and imports are outside the current workflow.
 All routes use the existing application access policy and return
@@ -42,17 +42,17 @@ Require canonical Gregorian YYYY-MM-DD. New entries and summary cutoffs cannot
 exceed the server UTC date. Matching committed replay precedes mutable date and
 ledger checks. The server supplies portfolio currency and source.
 
-Cash writes require writable managed v2 and USD or EUR. Availability returns
+Cash writes require writable managed V2 or validated V3 and USD or EUR. Availability returns
 `upgrade_required` with offline guidance for eligible v1, `read_only` for a
 read-only target, and `unsupported_cash_currency` for an inherited unsupported
-currency on an otherwise writable v2 target. A read can also fail with a typed
+currency on an otherwise writable target. A read can also fail with a typed
 error below when the portfolio or database is unavailable. Availability is
 advisory. A subsequent write rechecks authorization, scope and ledger validity.
 
 The cash summary validates the recorded portfolio history in its read snapshot.
 It uses the explicit inclusive cutoff to sum signed external flows and trade
 costs and proceeds. It requires no prices. Invalid history, including defects
-outside the selected cutoff, makes the summary unavailable. Supported v1, v2
+outside the selected cutoff, makes the summary unavailable. Supported V1, V2, V3
 and legacy read-only targets retain this summary even when cash entry is disabled.
 
 ## Error and reconciliation contract
@@ -95,8 +95,11 @@ record, so the frozen cash details have tab-scoped persistence and limited priva
 
 After restart or session loss, restore the protected session and get fresh
 availability. Substitute only the transport context after checking that both
-logical tokens match the frozen command. A database replacement or restored
-epoch fences the old command. Operation IDs are opaque correlation identifiers
+logical tokens match the frozen command. Offline V2-to-V3 migration keeps both
+tokens and preserves the original receipt and effect. Adoption, replacement with
+another history, and restore fence the original command. The financial endpoint
+only resolves financial receipts in the relevant portfolio and active epoch.
+Operation IDs are opaque correlation identifiers
 in the status URL, not credentials. Logical binding tokens travel in headers
 for lookup to keep them out of URLs. The protected launcher disables API access
 logs. The routes do not log submitted payloads or return raw database errors.
@@ -104,12 +107,13 @@ logs. The routes do not log submitted payloads or return raw database errors.
 ## Cash and report revisions
 
 Cash revision binds physical and logical database identity and active epoch
-on v2, with the current database context as the fallback for supported
+on V2 and V3, with the current database context as the fallback for supported
 legacy schemas. It also binds portfolio ID and its cash-flow row count. A new
 cash movement changes that portfolio's revision. Replay, rollback and writes
 to another portfolio leave it stable. Restore or database replacement changes
 the binding. This token tracks append-only cash activity within the supported
-model. It does not track arbitrary external edits, trade activity or market data.
+model. It does not track arbitrary external edits, trade activity, catalog
+metadata or market data. Reload report previews after migration or replacement.
 
 For report preview, send `X-RiskEngine-Report-Revisions: 1`. The response supplies
 `X-RiskEngine-Cash-Revision` and `X-RiskEngine-Report-Revision`. Keep both with

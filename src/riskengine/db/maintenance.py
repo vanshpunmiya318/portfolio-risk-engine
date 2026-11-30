@@ -9,6 +9,7 @@ from hashlib import file_digest
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import stat
@@ -21,16 +22,18 @@ from zipfile import BadZipFile, ZIP_STORED, ZipFile
 from riskengine.db.application_writes import ApplicationWriteError, ApplicationWrites, _closing
 from riskengine.db.connection import get_connection
 from riskengine.db.lifecycle import (
-    DATABASE_NAME, RECEIPT_SCHEMA_VERSION, SCHEMA_VERSION, DatabaseLifecycleError, _copy_snapshot,
-    _prepare_v2_staged_image, _print_cli, _provisioning_file, _read_snapshot, _validate,
-    managed_database_path, read_database_metadata,
+    CATALOG_SCHEMA_VERSION, DATABASE_NAME, RECEIPT_SCHEMA_VERSION, SCHEMA_VERSION,
+    DatabaseLifecycleError, DatabaseMetadata, _copy_snapshot, _prepare_v2_staged_image,
+    _prepare_v3_staged_image, _print_cli, _provisioning_file, _read_snapshot, _fresh_database_id, _fresh_epoch, _epoch_in_receipts,
+    _verify_new_catalog, _verify_offline_rows, _verify_v3_preservation, managed_database_path,
+    read_database_metadata, validate_offline_image, validate_v3_image,
 )
 from riskengine.db.maintenance_lock import MaintenanceError, database_ownership, exists, pending_path, sidecars
 
 
 FORMAT_VERSION = 1
 MANIFEST = "manifest.json"
-MANAGED_VERSIONS = (SCHEMA_VERSION, RECEIPT_SCHEMA_VERSION)
+MANAGED_VERSIONS = (SCHEMA_VERSION, RECEIPT_SCHEMA_VERSION, CATALOG_SCHEMA_VERSION)
 
 
 @dataclass(frozen=True)
@@ -79,13 +82,13 @@ def _digest(path: Path) -> str:
 
 
 def _validate_managed(connection: sqlite3.Connection) -> int:
-    version = _validate(connection)
+    version = validate_offline_image(connection)
     if version not in MANAGED_VERSIONS:
         raise MaintenanceError("Expected a managed schema version. Use lifecycle adoption for a legacy database.")
     return version
 
 
-def _standalone(path: Path, *, archived: bool = False) -> int:
+def _standalone(path: Path, *, archived: bool = False, private_v3: bool = False) -> int:
     ApplicationWrites._identity(path)
     if sidecars(path):
         raise MaintenanceError("SQLite sidecars are present. Close all SQLite users and resolve the sidecars through SQLite before retrying. Keep the files together.")
@@ -99,6 +102,9 @@ def _standalone(path: Path, *, archived: bool = False) -> int:
     # Only for an operation-owned or exclusively held file with no sidecars.
     # Immutable access avoids creating WAL/SHM while inspecting clean WAL headers.
     with _closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+        if private_v3:
+            validate_v3_image(connection)
+            return CATALOG_SCHEMA_VERSION
         return _validate_managed(connection)
 
 
@@ -124,9 +130,10 @@ def _workspace(parent: Path | None = None, *, preserve_on_marker: Path | None = 
                 primary.add_note(message)
 
 
-def _artifact_directory(database: Path, name: str) -> Path:
+def _artifact_directory(database: Path, name: str, *, create: bool = True) -> Path:
     directory = database.parent / name
-    directory.mkdir(exist_ok=True)
+    if create:
+        directory.mkdir(exist_ok=True)
     if directory.resolve() != directory or (
         getattr(directory.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     ):
@@ -252,10 +259,20 @@ def create_backup(data_root: Path | None = None) -> Path:
 def _write_marker(
     database: Path, previous: str | None, expected: str, *,
     source_digest: str | None = None, safety_backup_digest: str | None = None,
+    v3_backup_name: str | None = None,
+    restore_evidence: dict | None = None, recovery_evidence: dict | None = None,
 ) -> None:
     marker = {"previous": previous, "expected": expected}
     if source_digest is not None:
         marker.update(source_digest=source_digest, safety_backup_digest=safety_backup_digest)
+    if v3_backup_name is not None:
+        marker.update(schema_transition=[CATALOG_SCHEMA_VERSION if restore_evidence else RECEIPT_SCHEMA_VERSION,
+                                         CATALOG_SCHEMA_VERSION],
+                      safety_backup=v3_backup_name)
+    if restore_evidence is not None:
+        marker["restore_evidence"] = restore_evidence
+    if recovery_evidence is not None:
+        marker["recovery_evidence"] = recovery_evidence
     with pending_path(database).open("x", encoding="utf-8") as stream:
         json.dump(marker, stream)
         stream.flush()
@@ -268,64 +285,173 @@ def _check_active(database: Path, expected: str) -> None:
         raise MaintenanceError("Active database differs from the expected database. Keep all preservation artifacts.")
 
 
-def _rotate_staged_epoch(replacement: Path, discarded_epoch: bytes | None) -> None:
+def _activate_replacement(database: Path, replacement: Path, previous: str, expected: str,
+                          source_digest: str, safety_digest: str, *, v3_backup_name: str | None = None,
+                          restore_evidence: dict | None = None) -> None:
+    _write_marker(database, previous, expected, source_digest=source_digest, safety_backup_digest=safety_digest,
+                  v3_backup_name=v3_backup_name, restore_evidence=restore_evidence)
+    # Same-volume replace after every SQLite handle on both images has closed.
+    os.replace(replacement, database)
+
+
+def _offline_metadata(path: Path) -> DatabaseMetadata:
+    with _closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+        return read_database_metadata(connection)
+
+
+def _check_active_v3(database: Path, expected: str, metadata: DatabaseMetadata) -> None:
+    _standalone(database, archived=True, private_v3=True)
+    if _offline_metadata(database) != metadata or _digest(database) != expected:
+        raise MaintenanceError("Active V3 image differs from the verified replacement. Keep all preservation artifacts.")
+
+
+def _migrate_v2_to_v3(data_root: Path) -> MaintenanceResult:
+    """Private offline migration. The operator command and V3 lifecycle gates remain unchanged."""
+    database = _managed_target(data_root)
+
+    def migrate() -> MaintenanceResult:
+        identity = ApplicationWrites._identity(database)
+        if _standalone(database, archived=True) != RECEIPT_SCHEMA_VERSION:
+            raise MaintenanceError("Private V3 migration requires a standalone managed V2 database.")
+        previous = _digest(database)
+        metadata = _offline_metadata(database)
+        preserved = _backup(database, "pre-migration", offline=True)
+        try:
+            safety = verify_backup(preserved)
+            if safety.schema_version != RECEIPT_SCHEMA_VERSION or safety.sha256 != previous:
+                raise MaintenanceError("Verified V2 backup does not match the accepted source image.")
+            with _workspace(database.parent, preserve_on_marker=pending_path(database)) as work:
+                source = work / "verified-v2.db"
+                replacement = work / DATABASE_NAME
+                if _extract_backup(preserved, source) != safety or _offline_metadata(source) != metadata:
+                    raise MaintenanceError("Verified V2 backup identity changed before staging.")
+                with source.open("rb") as original, replacement.open("xb") as stage:
+                    shutil.copyfileobj(original, stage)
+                with _closing(get_connection(replacement)) as staged:
+                    _prepare_v3_staged_image(staged)
+                _standalone(replacement, archived=True, private_v3=True)
+                with _closing(get_connection(source, read_only=True)) as original, \
+                     _closing(get_connection(replacement, read_only=True)) as staged:
+                    _verify_v3_preservation(original, staged)
+                expected = _digest(replacement)
+                if verify_backup(preserved) != safety:
+                    raise MaintenanceError("Verified V2 backup changed before activation.")
+                if (ApplicationWrites._identity(database) != identity or sidecars(database)
+                        or _digest(database) != previous or _offline_metadata(database) != metadata):
+                    raise MaintenanceError("Managed V2 source changed before activation.")
+                _activate_replacement(database, replacement, previous, expected, previous, safety.sha256,
+                                      v3_backup_name=preserved.name)
+                _check_active_v3(database, expected, metadata)
+                pending_path(database).unlink()
+        except BaseException as error:
+            error.add_note(f"Pre-migration backup retained at {preserved}. Keep the active image and maintenance evidence.")
+            raise
+        return MaintenanceResult(database, preserved, previous, safety.sha256, expected)
+
+    return _owned_operation(database, migrate, exclusive=True)
+
+
+def _rotate_staged_epoch(replacement: Path, displaced: DatabaseMetadata | None, *, fresh_identity: bool = False) -> DatabaseMetadata:
     with _closing(get_connection(replacement)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         metadata = read_database_metadata(connection)
-        epoch = metadata.next_epoch().active_write_epoch
-        while epoch == discarded_epoch or connection.execute(
-            "SELECT 1 FROM operation_receipts WHERE write_epoch = ? LIMIT 1", (epoch,)
-        ).fetchone():
-            epoch = metadata.next_epoch().active_write_epoch
-        connection.execute("UPDATE database_metadata SET active_write_epoch = ? WHERE singleton = 1", (epoch,))
+        version = validate_offline_image(connection)
+        database_id = metadata.database_id
+        if fresh_identity and displaced is not None and database_id == displaced.database_id:
+            database_id = _fresh_database_id(displaced.database_id)
+        epoch = _fresh_epoch(connection, version, database_id, displaced.active_write_epoch if displaced else None,
+                             metadata.active_write_epoch)
+        connection.execute("UPDATE database_metadata SET database_id=?, active_write_epoch=? WHERE singleton=1",
+                           (database_id, epoch))
+        return DatabaseMetadata(database_id, epoch)
 
 
-def _replace_database(database: Path, bundle: Path | None) -> MaintenanceResult:
+def _replace_database(database: Path, bundle: Path | None, *, upgrade_to_v3: bool = False) -> MaintenanceResult:
     migrating = bundle is None
 
     def replace() -> MaintenanceResult:
         identity = ApplicationWrites._identity(database)
         version = _standalone(database)
         if migrating and version != SCHEMA_VERSION:
-            raise MaintenanceError("Offline migration requires managed schema version 1. Version 2 is already active.")
+            raise MaintenanceError("Unqualified migration requires managed schema version 1. An upgraded schema is already active. Select --to-version 3 explicitly for V2.")
+        if upgrade_to_v3 and version != CATALOG_SCHEMA_VERSION:
+            raise MaintenanceError("Upgrade-and-restore requires an existing V3 target.")
+        if version == CATALOG_SCHEMA_VERSION:
+            _standalone(database, archived=True)
         previous = _digest(database)
         preserved = None
         verified = False
         try:
             with _workspace(database.parent, preserve_on_marker=pending_path(database)) as work:
                 replacement = work / DATABASE_NAME
-                source_digest = previous if migrating else _extract_backup(bundle, replacement).sha256
+                source = work / "restore-source.db"
+                source_info = None if migrating else _extract_backup(bundle, source)
+                if source_info is not None:
+                    if source_info.schema_version == CATALOG_SCHEMA_VERSION and version != CATALOG_SCHEMA_VERSION:
+                        raise MaintenanceError("A V3 backup requires an existing V3 target.")
+                    if version == CATALOG_SCHEMA_VERSION and (source_info.schema_version != CATALOG_SCHEMA_VERSION) != upgrade_to_v3:
+                        raise MaintenanceError("Use explicit upgrade-and-restore for an older backup into V3; use ordinary restore for V3 backups.")
+                    with source.open("rb") as original, replacement.open("xb") as stage:
+                        shutil.copyfileobj(original, stage)
+                source_digest = previous if migrating else source_info.sha256
                 preserved = _backup(database, "pre-migration" if migrating else "pre-restore", offline=True)
                 safety = verify_backup(preserved)
                 if safety.schema_version != version:
                     raise MaintenanceError("Safety backup schema version does not match the active database.")
+                if version == CATALOG_SCHEMA_VERSION and safety.sha256 != previous:
+                    raise MaintenanceError("Verified V3 safety backup does not match the accepted target image.")
                 if ApplicationWrites._identity(database) != identity or sidecars(database) or _digest(database) != previous:
                     raise MaintenanceError("Managed database changed before replacement.")
                 if migrating:
                     # Upgrade the verified snapshot, never the active file.
-                    _extract_backup(preserved, replacement)
+                    if _extract_backup(preserved, source) != safety:
+                        raise MaintenanceError("Verified migration backup changed before staging.")
+                    shutil.copyfile(source, replacement)
                 replacement_version = _standalone(replacement, archived=True)
-                if replacement_version == SCHEMA_VERSION and (migrating or version == RECEIPT_SCHEMA_VERSION):
+                if replacement_version == SCHEMA_VERSION and (migrating or version in (RECEIPT_SCHEMA_VERSION, CATALOG_SCHEMA_VERSION)):
                     with _closing(get_connection(replacement)) as connection:
                         _prepare_v2_staged_image(connection)
                     replacement_version = RECEIPT_SCHEMA_VERSION
-                elif replacement_version == RECEIPT_SCHEMA_VERSION:
-                    discarded_epoch = None
-                    if version == RECEIPT_SCHEMA_VERSION:
-                        with _closing(sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
-                            discarded_epoch = read_database_metadata(connection).active_write_epoch
-                    _rotate_staged_epoch(replacement, discarded_epoch)
+                if version == CATALOG_SCHEMA_VERSION and replacement_version == RECEIPT_SCHEMA_VERSION:
+                    v2_stage = work / "verified-v2.db"
+                    shutil.copyfile(replacement, v2_stage)
+                    with _closing(get_connection(replacement)) as connection:
+                        _prepare_v3_staged_image(connection)
+                        with _closing(get_connection(v2_stage, read_only=True)) as staged_v2:
+                            _verify_v3_preservation(staged_v2, connection)
+                    replacement_version = CATALOG_SCHEMA_VERSION
+                restored = None
+                if not migrating and replacement_version in (RECEIPT_SCHEMA_VERSION, CATALOG_SCHEMA_VERSION):
+                    displaced = _offline_metadata(database) if version in (
+                        RECEIPT_SCHEMA_VERSION, CATALOG_SCHEMA_VERSION) else None
+                    restored = _rotate_staged_epoch(replacement, displaced, fresh_identity=source_info.schema_version == SCHEMA_VERSION)
+                _verify_restored_rows(source, replacement, version if migrating else source_info.schema_version,
+                                      replacement_version)
                 if _standalone(replacement, archived=True) != replacement_version:
                     raise MaintenanceError("Replacement database has an unexpected schema version.")
                 expected = _digest(replacement)
                 if ApplicationWrites._identity(database) != identity or sidecars(database) or _digest(database) != previous:
                     raise MaintenanceError("Managed database changed before replacement.")
-                _write_marker(database, previous, expected, source_digest=source_digest, safety_backup_digest=safety.sha256)
-                # Same-volume replace. No SQLite handles are held on either file.
-                os.replace(replacement, database)
+                if version == CATALOG_SCHEMA_VERSION:
+                    if verify_backup(preserved) != safety or _digest(source) != source_digest:
+                        raise MaintenanceError("Verified restore evidence changed before activation.")
+                    if ApplicationWrites._identity(database) != identity or sidecars(database) or _digest(database) != previous:
+                        raise MaintenanceError("Managed database changed before replacement.")
+                    _activate_replacement(database, replacement, previous, expected, source_digest, safety.sha256,
+                                          v3_backup_name=preserved.name, restore_evidence={
+                                              "workspace": work.name, "source_version": source_info.schema_version,
+                                              "database_id": restored.database_id.hex(), "epoch": restored.active_write_epoch.hex(),
+                                          })
+                else:
+                    _activate_replacement(database, replacement, previous, expected, source_digest, safety.sha256)
                 _check_active(database, expected)
                 verified = True
-            pending_path(database).unlink()
+                if version == CATALOG_SCHEMA_VERSION:
+                    if _offline_metadata(database) != restored:
+                        raise MaintenanceError("Active V3 restore metadata differs from the verified replacement.")
+                    pending_path(database).unlink()
+            if version != CATALOG_SCHEMA_VERSION:
+                pending_path(database).unlink()
         except BaseException as error:
             if preserved is not None:
                 error.add_note(f"Verified pre-restore backup retained at {preserved}.")
@@ -338,13 +464,28 @@ def _replace_database(database: Path, bundle: Path | None) -> MaintenanceResult:
     return _owned_operation(database, replace, exclusive=True)
 
 
-def restore_backup(bundle: Path, data_root: Path | None = None) -> MaintenanceResult:
+def _verify_restored_rows(source: Path, replacement: Path, source_version: int, target_version: int) -> None:
+    with _closing(get_connection(source, read_only=True)) as original, \
+         _closing(get_connection(replacement, read_only=True)) as restored:
+        _verify_offline_rows(original, restored, source_version, metadata_changed=True)
+        if source_version == SCHEMA_VERSION and target_version in (RECEIPT_SCHEMA_VERSION, CATALOG_SCHEMA_VERSION):
+            if restored.execute("SELECT 1 FROM operation_receipts LIMIT 1").fetchone():
+                raise MaintenanceError("An upgraded V1 restore must have an empty financial receipt table.")
+        if source_version != CATALOG_SCHEMA_VERSION and target_version == CATALOG_SCHEMA_VERSION:
+            _verify_new_catalog(restored)
+
+
+def restore_backup(bundle: Path, data_root: Path | None = None, *, upgrade_to_v3: bool = False) -> MaintenanceResult:
     """Restore a verified bundle while retaining a mandatory safety backup."""
-    return _replace_database(_managed_target(data_root), Path(bundle))
+    return _replace_database(_managed_target(data_root), Path(bundle), upgrade_to_v3=upgrade_to_v3)
 
 
-def migrate_database(data_root: Path | None = None) -> MaintenanceResult:
+def migrate_database(data_root: Path | None = None, *, to_version: int = RECEIPT_SCHEMA_VERSION) -> MaintenanceResult:
     """Upgrade a managed v1 database offline, preserving a verified v1 backup."""
+    if type(to_version) is not int or to_version not in (RECEIPT_SCHEMA_VERSION, CATALOG_SCHEMA_VERSION):
+        raise MaintenanceError("Choose migration target version 2 or 3.")
+    if to_version == CATALOG_SCHEMA_VERSION:
+        return _migrate_v2_to_v3(data_root)
     return _replace_database(_managed_target(data_root), None)
 
 
@@ -393,7 +534,7 @@ def recover_database(data_root: Path | None = None) -> MaintenanceResult:
                 rehearsal = work / database.name
                 _require_hot_journal(rehearsal)
                 _recover_with_sqlite(rehearsal)
-                _standalone(rehearsal)
+                recovered_version = _standalone(rehearsal)
                 expected = _digest(rehearsal)
             if (
                 tuple(ApplicationWrites._identity(path) for path in originals) != identities
@@ -403,7 +544,12 @@ def recover_database(data_root: Path | None = None) -> MaintenanceResult:
                 raise MaintenanceError("Original recovery files changed during preservation.")
             # The unrecovered main file is not a valid state to acknowledge, even
             # if someone later separates it from the hot journal.
-            _write_marker(database, None, expected)
+            if recovered_version == CATALOG_SCHEMA_VERSION:
+                _write_marker(database, None, expected, recovery_evidence={
+                    "directory": preserved.name, "database": hashes[0], "journal": hashes[1],
+                })
+            else:
+                _write_marker(database, None, expected)
             _recover_with_sqlite(database)
             _check_active(database, expected)
             pending_path(database).unlink()
@@ -416,34 +562,141 @@ def recover_database(data_root: Path | None = None) -> MaintenanceResult:
     return _owned_operation(database, recover, exclusive=True)
 
 
+def _unique_json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate marker field")
+    return result
+
+
+def _read_pending_marker(marker: Path) -> dict:
+    ApplicationWrites._identity(marker)
+    try:
+        with marker.open("rb") as stream:
+            payload = stream.read(4097)
+        if len(payload) > 4096:
+            raise ValueError("Marker too large")
+        expected = json.loads(payload, object_pairs_hook=_unique_json_object)
+        keys = {"previous", "expected"}
+        provenance = {"source_digest", "safety_backup_digest"}
+        transition = keys | provenance | {"schema_transition", "safety_backup"}
+        allowed = (keys, keys | provenance, transition, transition | {"restore_evidence"},
+                   keys | {"recovery_evidence"})
+        if (
+            not isinstance(expected, dict) or set(expected) not in allowed
+            or not _valid_digest(expected["expected"])
+            or (expected["previous"] is not None and not _valid_digest(expected["previous"]))
+            or (provenance <= expected.keys() and (
+                expected["previous"] is None or not all(_valid_digest(expected[key]) for key in provenance)
+            ))
+        ):
+            raise ValueError("Invalid marker")
+        if "schema_transition" in expected:
+            restore = "restore_evidence" in expected
+            if (
+                expected["schema_transition"] != ([3, 3] if restore else [2, 3])
+                or any(type(version) is not int for version in expected["schema_transition"])
+                or expected["previous"] == expected["expected"]
+                or expected["previous"] != expected["safety_backup_digest"]
+                or not re.fullmatch(r"pre-(?:restore|migration)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}\.riskbackup", expected["safety_backup"])
+                or not expected["safety_backup"].startswith("pre-restore-" if restore else "pre-migration-")
+                or (not restore and expected["source_digest"] != expected["previous"])
+            ):
+                raise ValueError("Invalid V3 transition evidence")
+            if restore:
+                evidence = expected["restore_evidence"]
+                if (not isinstance(evidence, dict) or set(evidence) != {"workspace", "source_version", "database_id", "epoch"}
+                        or type(evidence["source_version"]) is not int or evidence["source_version"] not in MANAGED_VERSIONS
+                        or not re.fullmatch(r"\.portfolio-maintenance-[a-z0-9_]{8}", evidence["workspace"])
+                        or any(not re.fullmatch(r"[0-9a-f]{32}", evidence[key]) for key in ("database_id", "epoch"))):
+                    raise ValueError("Invalid V3 restore evidence")
+                DatabaseMetadata(bytes.fromhex(evidence["database_id"]), bytes.fromhex(evidence["epoch"]))
+        if "recovery_evidence" in expected:
+            evidence = expected["recovery_evidence"]
+            if (expected["previous"] is not None or not isinstance(evidence, dict)
+                    or set(evidence) != {"directory", "database", "journal"}
+                    or not re.fullmatch(r"original-[a-z0-9_]{8}", evidence["directory"])
+                    or not all(_valid_digest(evidence[key]) for key in ("database", "journal"))):
+                raise ValueError("Invalid recovery evidence")
+    except (ValueError, TypeError, AttributeError, RecursionError) as error:
+        raise MaintenanceError("Pending marker is invalid. Keep the database and all maintenance artifacts for offline inspection.") from error
+    return expected
+
+
+def _acknowledge_v3_transition(database: Path, expected: dict, digest: str) -> None:
+    try:
+        directory = _artifact_directory(database, "backups", create=False)
+    except FileNotFoundError as error:
+        raise MaintenanceError("The retained safety backup directory is missing.") from error
+    with _workspace() as work:
+        safety_image = work / DATABASE_NAME
+        safety = _extract_backup(directory / expected["safety_backup"], safety_image)
+        original_version = expected["schema_transition"][0]
+        if safety.schema_version != original_version or safety.sha256 != expected["safety_backup_digest"]:
+            raise MaintenanceError("The retained safety backup does not match the maintenance marker.")
+        restore = expected.get("restore_evidence")
+        if restore is not None:
+            workspace = _artifact_directory(database, restore["workspace"], create=False)
+            source = workspace / "restore-source.db"
+            if (_standalone(source, archived=True) != restore["source_version"]
+                    or _digest(source) != expected["source_digest"]):
+                raise MaintenanceError("The retained restore source does not match the maintenance marker.")
+            metadata = DatabaseMetadata(bytes.fromhex(restore["database_id"]), bytes.fromhex(restore["epoch"]))
+            displaced = _offline_metadata(safety_image)
+            prior = _offline_metadata(source) if restore["source_version"] in (2, 3) else None
+            with _closing(get_connection(source, read_only=True)) as original:
+                if (metadata.active_write_epoch == displaced.active_write_epoch
+                        or (prior is None and metadata.database_id == displaced.database_id)
+                        or (prior is not None and (metadata.database_id != prior.database_id
+                                                   or metadata.active_write_epoch == prior.active_write_epoch
+                                                   or _epoch_in_receipts(original, restore["source_version"], metadata.active_write_epoch)))):
+                    raise MaintenanceError("The recorded V3 restore does not satisfy identity and epoch fencing.")
+        if digest == expected["previous"]:
+            if _standalone(database, archived=True) != original_version:
+                raise MaintenanceError("The original accepted image could not be verified.")
+        elif restore is None:
+            _check_active_v3(database, digest, _offline_metadata(safety_image))
+            with _closing(get_connection(safety_image, read_only=True)) as original, \
+                 _closing(get_connection(database, read_only=True)) as active:
+                _verify_v3_preservation(original, active)
+        else:
+            _check_active_v3(database, digest, metadata)
+            _verify_restored_rows(source, database, restore["source_version"], CATALOG_SCHEMA_VERSION)
+
+
+def _acknowledge_v3_recovery(database: Path, evidence: dict) -> None:
+    root = _artifact_directory(database, "recovery", create=False)
+    preserved = root / evidence["directory"]
+    if preserved.resolve() != preserved:
+        raise MaintenanceError("Recovery storage is a filesystem alias.")
+    for name, digest in ((DATABASE_NAME, evidence["database"]), (DATABASE_NAME + "-journal", evidence["journal"])):
+        path = preserved / name
+        ApplicationWrites._identity(path)
+        if _digest(path) != digest:
+            raise MaintenanceError("The retained recovery files do not match the maintenance marker.")
+    _standalone(database, archived=True, private_v3=True)
+
+
 def check_active(data_root: Path | None = None) -> Path:
     """Validate and acknowledge a pending outcome if its expected active bytes are known."""
     database = _managed_target(data_root)
 
     def acknowledge() -> Path:
         marker = pending_path(database)
-        ApplicationWrites._identity(marker)
-        try:
-            with marker.open("rb") as stream:
-                payload = stream.read(4097)
-                expected = json.loads(payload)
-            keys = {"previous", "expected"}
-            provenance = {"source_digest", "safety_backup_digest"}
-            if (
-                len(payload) > 4096 or not isinstance(expected, dict)
-                or (set(expected) != keys and set(expected) != keys | provenance)
-                or not _valid_digest(expected["expected"])
-                or (expected["previous"] is not None and not _valid_digest(expected["previous"]))
-                or (provenance <= expected.keys() and (
-                    expected["previous"] is None or not all(_valid_digest(expected[key]) for key in provenance)
-                ))
-            ):
-                raise ValueError("Invalid marker")
-        except (ValueError, TypeError, AttributeError) as error:
-            raise MaintenanceError("Pending marker is invalid. Keep the database and all maintenance artifacts for offline inspection.") from error
-        _standalone(database)
-        if _digest(database) not in (expected["previous"], expected["expected"]):
+        expected = _read_pending_marker(marker)
+        if sidecars(database):
+            raise MaintenanceError("SQLite sidecars are present. Keep all maintenance artifacts.")
+        digest = _digest(database)
+        if digest not in (expected["previous"], expected["expected"]):
             raise MaintenanceError("Active database differs from the recorded valid states. Keep it offline and preserve all copies.")
+        if "schema_transition" in expected:
+            _acknowledge_v3_transition(database, expected, digest)
+        elif "recovery_evidence" in expected:
+            _acknowledge_v3_recovery(database, expected["recovery_evidence"])
+        elif _standalone(database) == CATALOG_SCHEMA_VERSION:
+            raise MaintenanceError("A V3 image requires version-aware maintenance evidence.")
+        if sidecars(database) or _digest(database) != digest:
+            raise MaintenanceError("Active database changed during acknowledgement. Keep it offline.")
         marker.unlink()
         return database
 
@@ -453,14 +706,19 @@ def check_active(data_root: Path | None = None) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("backup", "verify", "restore", "migrate", "recover", "check-active"):
+    for name in ("backup", "verify", "restore", "upgrade-and-restore", "migrate", "recover", "check-active"):
         command = commands.add_parser(name)
-        if name in ("verify", "restore"):
+        if name in ("verify", "restore", "upgrade-and-restore"):
             command.add_argument("bundle", type=Path)
         if name != "verify":
             command.add_argument("--data-root", type=Path)
         if name in ("restore", "migrate", "recover", "check-active"):
             command.add_argument("--confirm", required=True, action="store_true", help="Acknowledge offline maintenance.")
+        if name == "migrate":
+            command.add_argument("--to-version", choices=(2, 3), type=int, default=2)
+        if name == "upgrade-and-restore":
+            command.add_argument("--confirm-replace-history", required=True, action="store_true",
+                                 help="Replace V3 history with the older image, including catalog records and receipts absent from the source.")
     args = parser.parse_args()
     try:
         if args.command == "verify":
@@ -473,8 +731,10 @@ def main() -> int:
         else:
             if args.command == "restore":
                 result = restore_backup(args.bundle, args.data_root)
+            elif args.command == "upgrade-and-restore":
+                result = restore_backup(args.bundle, args.data_root, upgrade_to_v3=True)
             elif args.command == "migrate":
-                result = migrate_database(args.data_root)
+                result = migrate_database(args.data_root, to_version=args.to_version)
             else:
                 result = recover_database(args.data_root)
             message = f"Verified active database at {result.database}. Preserved files at {result.preserved}"

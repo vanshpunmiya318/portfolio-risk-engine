@@ -1,4 +1,4 @@
-﻿"""Cash entry from real Chrome against the production API and disposable databases."""
+"""Cash entry from real Chrome against the production API and disposable databases."""
 
 from contextlib import closing, ExitStack
 import json
@@ -18,6 +18,9 @@ CASH_HOOKS = BROWSER_HOOKS + """
 window.cashPosts = [];
 const observedFetch = window.fetch;
 window.fetch = async (path, init) => {
+  if (window.incompleteCashStatus && String(path).includes('/cash-flows/operations/')) {
+    return Response.json({status: 'committed'});
+  }
   if (window.holdCashReport && String(path).includes('/report?')) {
     return new Promise(resolve => { window.releaseCashReport = async () => resolve(await observedFetch(path, init)); });
   }
@@ -49,7 +52,9 @@ def cash_db(tmp_path, monkeypatch, request):
         db.execute("INSERT INTO portfolios VALUES (1, ?, 'USD'), (2, 'Other portfolio', 'EUR')",
                    ("Primary cash portfolio " + "Long name " * 6,))
     monkeypatch.setenv("RISKENGINE_DB", str(path))
-    if version == "read-only":
+    if version in (3, "v3-read-only"):
+        maintenance.migrate_database(path.parent, to_version=3)
+    if version in ("read-only", "v3-read-only"):
         monkeypatch.delenv("RISKENGINE_WRITE_DATA_ROOT", raising=False)
     else:
         monkeypatch.setenv("RISKENGINE_WRITE_DATA_ROOT", str(path.parent))
@@ -202,38 +207,58 @@ def test_storage_failure_and_history_deficit(cash_db, monkeypatch, tmp_path):
 
 
 def test_prior_uncertainty_and_exact_replay(cash_db, monkeypatch, tmp_path):
-    with serving(monkeypatch) as port, browser(tmp_path, port) as (cdp, js):
-        tab = Tab(cdp, js)
-        tab.start()
-        tab.summary("US$0.00")
-        js("window.dropBeforeCash = true")
-        tab.move("000100.2500")
-        tab.text("may have been recorded")
-        original = tab.frozen()
-        assert original["amount"] == "000100.2500" and original["uncertainty"] == "prior"
-        cdp("Page.reload")
-        tab.text("Saved movement")
-        tab.select(2)
-        tab.summary("€0.00")
-        tab.button("Check movement status")
-        tab.text("No receipt is visible")
-        with application_database_ownership(cash_db, writer=True):
-            tab.button("Replay exact movement")
-            tab.button("Confirm exact replay")
-            tab.text("Another database write is in progress")
-        assert tab.frozen() == original
-        tab.button("Check movement status")
+    with ExitStack() as chrome:
+        with serving(monkeypatch) as port:
+            cdp, js = chrome.enter_context(browser(tmp_path, port))
+            tab = Tab(cdp, js)
+            tab.start()
+            tab.summary("US$0.00")
+            js("window.dropBeforeCash = true")
+            tab.move("000100.2500")
+            tab.text("may have been recorded")
+            original = tab.frozen()
+            original_attempt, = js("cashPosts")
+            assert original["amount"] == "000100.2500" and original["uncertainty"] == "prior"
+        maintenance.migrate_database(cash_db.parent, to_version=3)
+        with serving(monkeypatch, port=port):
+            tab.start()
+            check_absence_and_exact_replay(cash_db, tab, js, original, original_attempt)
+
+
+def check_absence_and_exact_replay(cash_db, tab, js, original, original_attempt):
+    tab.text("Saved movement")
+    assert tab.frozen() == original
+    tab.select(2)
+    tab.summary("€0.00")
+    js("window.incompleteCashStatus = true")
+    tab.button("Check movement status")
+    tab.text("may have been recorded")
+    assert tab.frozen() == original
+    js("window.incompleteCashStatus = false")
+    tab.button("Check movement status")
+    tab.text("No receipt is visible")
+    with application_database_ownership(cash_db, writer=True):
         tab.button("Replay exact movement")
         tab.button("Confirm exact replay")
-        tab.text("Deposit recorded.")
-        assert tab.frozen() is None
-        attempts = js("cashPosts")
-        assert len(attempts) == 2 and attempts[0] == attempts[1]
-        assert attempts[0]["operation_id"] == original["operation_id"]
-        assert attempts[0]["amount"] == original["amount"]
-        tab.summary("€0.00")
-        tab.select(1)
-        tab.summary("US$100.25")
+        tab.text("Another database write is in progress")
+    assert tab.frozen() == original
+    tab.button("Check movement status")
+    tab.button("Replay exact movement")
+    tab.button("Confirm exact replay")
+    tab.text("Deposit recorded.")
+    assert tab.frozen() is None
+    attempts = js("cashPosts")
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert attempts[0] == original_attempt | {"context": attempts[0]["context"]}
+    assert attempts[0]["context"] != original_attempt["context"]
+    assert attempts[0]["operation_id"] == original["operation_id"]
+    assert attempts[0]["amount"] == original["amount"]
+    tab.summary("€0.00")
+    tab.select(1)
+    tab.summary("US$100.25")
+    with closing(get_connection(cash_db, read_only=True)) as db:
+        assert db.execute("SELECT count(*) FROM cash_flows").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM operation_receipts").fetchone() == (1,)
 
 
 def test_lost_receipt_restart_and_restore_fencing(cash_db, monkeypatch, tmp_path):
@@ -250,10 +275,14 @@ def test_lost_receipt_restart_and_restore_fencing(cash_db, monkeypatch, tmp_path
             original = tab.frozen()
             cdp("Page.reload")
             tab.text("Saved movement")
+        with closing(get_connection(cash_db, read_only=True)) as db:
+            assert db.execute("SELECT count(*) FROM cash_flows").fetchone() == (1,)
+            assert db.execute("SELECT count(*) FROM operation_receipts").fetchone() == (1,)
+        maintenance.migrate_database(cash_db.parent, to_version=3)
         with serving(monkeypatch, port=port):
             tab.start(renew=False)
             tab.text("Local session unavailable")
-            assert tab.frozen()["operation_id"] == original["operation_id"]
+            assert tab.frozen() == original
             tab.start()
             tab.text("Saved movement")
             tab.summary("US$1.25")
@@ -261,11 +290,14 @@ def test_lost_receipt_restart_and_restore_fencing(cash_db, monkeypatch, tmp_path
             tab.text("Deposit recorded.")
             tab.summary("US$1.25")
             assert tab.frozen() is None
+            with closing(get_connection(cash_db, read_only=True)) as db:
+                assert db.execute("SELECT count(*) FROM cash_flows").fetchone() == (1,)
+                assert db.execute("SELECT count(*) FROM operation_receipts").fetchone() == (1,)
             js("window.loseCashAcknowledgement = true")
             tab.move("2.50")
             tab.text("may have been recorded")
             restored_record = tab.frozen()
-        maintenance.restore_backup(initial, cash_db.parent)
+        maintenance.restore_backup(initial, cash_db.parent, upgrade_to_v3=True)
         with serving(monkeypatch, port=port):
             tab.start()
             tab.text("Saved movement")
@@ -279,10 +311,27 @@ def test_lost_receipt_restart_and_restore_fencing(cash_db, monkeypatch, tmp_path
             tab.text("earlier outcome remains unconfirmed")
             assert tab.frozen() is None
             tab.summary("US$0.00")
+            js("window.dropBeforeCash = true")
+            tab.move("5")
+            tab.text("may have been recorded")
+            displaced = tab.frozen()
+        replacement = lifecycle.adopt_database(cash_db, tmp_path / "replacement", schema=3)
+        monkeypatch.setenv("RISKENGINE_DB", str(replacement))
+        monkeypatch.setenv("RISKENGINE_WRITE_DATA_ROOT", str(replacement.parent))
+        with serving(monkeypatch, port=port):
+            tab.start()
+            tab.text("Saved movement")
+            tab.summary("US$0.00")
+            assert tab.frozen() == displaced
+            tab.button("Check movement status")
+            tab.text("belongs to an earlier database")
+            assert tab.frozen() == displaced
+            assert js("cashPosts.length") == 0
 
 
 @pytest.mark.parametrize("cash_db,message", [
     (1, "Offline migration instructions"), ("read-only", "open in read-only mode"),
+    ("v3-read-only", "open in read-only mode"),
 ], indirect=["cash_db"])
 def test_read_only_summary_and_guidance(cash_db, monkeypatch, tmp_path, message):
     with serving(monkeypatch) as port, browser(tmp_path, port) as (cdp, js):
@@ -293,6 +342,7 @@ def test_read_only_summary_and_guidance(cash_db, monkeypatch, tmp_path, message)
         assert js("[...document.querySelectorAll('button')].find(b=>b.textContent==='Record cash movement').disabled")
 
 
+@pytest.mark.parametrize("cash_db", [2, 3], indirect=True)
 def test_cross_tab_cash_commit_invalidates_preview_and_late_markdown(cash_db, monkeypatch, tmp_path):
     with closing(get_connection(cash_db)) as db, db:
         db.execute("""INSERT INTO cash_flows VALUES
@@ -327,6 +377,7 @@ def test_cross_tab_cash_commit_invalidates_preview_and_late_markdown(cash_db, mo
         report.wait("[...document.querySelectorAll('.report-actions button')].some(b=>b.textContent==='Download preview JSON'&&!b.disabled)")
 
 
+@pytest.mark.parametrize("cash_db", [2, 3], indirect=True)
 def test_cross_tab_cash_refresh_preserves_analysis_controls(cash_db, monkeypatch, tmp_path):
     with serving(monkeypatch) as port, browser(tmp_path, port) as (cdp, js):
         analysis = Tab(cdp, js)

@@ -20,7 +20,7 @@ from riskengine.db.application_transactions import Outcome, TransactionError
 from riskengine.db.application_writes import ApplicationWriteError
 from riskengine.db.cash_commands import CASH_DEPOSIT, CASH_WITHDRAWAL, recorded_cash_summary
 from riskengine.db.lifecycle import (
-    DatabaseLifecycleError, RECEIPT_SCHEMA_VERSION, read_database_metadata, schema_version,
+    DatabaseLifecycleError, FINANCIAL_RECEIPT_VERSIONS, read_database_metadata, schema_version,
 )
 
 
@@ -205,7 +205,7 @@ def revision_digest(*parts):
 def cash_revision(connection, portfolio_id, context, identity):
     """Describe a portfolio's cash history in the caller's read snapshot."""
     binding = context
-    if schema_version(connection) == RECEIPT_SCHEMA_VERSION:
+    if schema_version(connection, application=True) in FINANCIAL_RECEIPT_VERSIONS:
         metadata = read_database_metadata(connection)
         binding = (identity, metadata.database_id.hex(), metadata.active_write_epoch.hex())
     count, = connection.execute(
@@ -251,7 +251,7 @@ def cash_availability(request: Request, portfolio_id: PortfolioId):
         with _read_snapshot(request, portfolio_id) as (connection, currency, context, identity):
             result = CashAvailability(available=False, today=utc_today().isoformat(),
                                       portfolio_id=portfolio_id, currency=currency)
-            version = schema_version(connection)
+            version = schema_version(connection, application=True)
             if isinstance(request.app.state.local_access, LocalAccess):
                 result.reason = request.app.state.probe_cash_writes(identity, version)
             else:
@@ -271,7 +271,7 @@ def cash_availability(request: Request, portfolio_id: PortfolioId):
         if reason not in ("recovery_required", "lock_contention"):
             reason = "storage_unavailable"
         return cash_error(503, reason)
-    except (TransactionError, DatabaseLifecycleError, OSError, sqlite3.Error) as error:
+    except (TransactionError, DatabaseLifecycleError, HTTPException, OSError, sqlite3.Error) as error:
         return _read_failure(error)
 
 
@@ -302,7 +302,7 @@ def cash_summary(request: Request, portfolio_id: PortfolioId,
                                    currency=currency, as_of=as_of, cash_revision=revision)
             return CashSummary(status="available", portfolio_id=portfolio_id, currency=currency, as_of=as_of,
                                cash_balance=balance, net_external_contributions=external, cash_revision=revision)
-    except (TransactionError, DatabaseLifecycleError, OSError, sqlite3.Error) as error:
+    except (TransactionError, DatabaseLifecycleError, HTTPException, OSError, sqlite3.Error) as error:
         return _read_failure(error)
 
 
@@ -312,5 +312,5 @@ def cash_revision_read(request: Request, portfolio_id: PortfolioId):
         with _read_snapshot(request, portfolio_id) as (connection, _, context, identity):
             return CashRevision(portfolio_id=portfolio_id,
                                 cash_revision=cash_revision(connection, portfolio_id, context, identity))
-    except (TransactionError, DatabaseLifecycleError, OSError, sqlite3.Error) as error:
+    except (TransactionError, DatabaseLifecycleError, HTTPException, OSError, sqlite3.Error) as error:
         return _read_failure(error)

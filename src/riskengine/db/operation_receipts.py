@@ -13,7 +13,7 @@ from typing import Literal
 
 from riskengine.db.application_transactions import Transaction, TransactionError, TransactionExecutor
 from riskengine.db.application_writes import (
-    BUSY_TIMEOUT_SECONDS, ApplicationWriteError, ApplicationWrites, _validate_receipt_database,
+    BUSY_TIMEOUT_SECONDS, ApplicationWriteError, ApplicationWrites, _validate_receipt_database, v3_requires_recovery,
 )
 from riskengine.db.lifecycle import DatabaseLifecycleError, DatabaseMetadata
 from riskengine.db.maintenance_lock import database_ownership
@@ -125,7 +125,7 @@ def _require_scope(select, expected: DatabaseMetadata, portfolio_id: int, phase:
 
 
 class DurableExecutor:
-    """Private v2 execution and status boundary for startup-authorized targets."""
+    """Private financial receipt boundary for startup-authorized managed targets."""
 
     def __init__(self, writes: ApplicationWrites, *, file_identity: tuple[int, int] | None = None,
                  reauthorize: Callable[[], None] | None = None):
@@ -178,10 +178,10 @@ class DurableExecutor:
                 raise TransactionError("invalid_effect", "operation", "unknown")
             if command.validate_after is not None:
                 command.validate_after(select, parameters, baseline)
-            tx.execute("INSERT INTO operation_receipts VALUES (?, ?, ?, ?, ?, ?, ?)", (*key, *signature, effect_id))
+            tx._record_operation_receipt((*key, *signature, effect_id))
             return effect_id
 
-        effect_id = self._executor._run_granted(operation, self._grant)
+        effect_id = self._executor._run_granted(operation, self._grant, receipt_only=True)
         return CommittedReceipt(command.kind, portfolio_id, effect_id)
 
     def lookup(
@@ -198,6 +198,8 @@ class DurableExecutor:
                 identity = self._writes._identity(path)
                 if self._file_identity is not None and identity != self._file_identity:
                     raise TransactionError("stale_context", "lookup", "unknown")
+                if v3_requires_recovery(path):
+                    raise TransactionError("recovery_required", "lookup", "unknown")
                 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=BUSY_TIMEOUT_SECONDS)) as db:
                     if self._writes._identity(path) != identity:
                         raise ApplicationWriteError("file_identity")

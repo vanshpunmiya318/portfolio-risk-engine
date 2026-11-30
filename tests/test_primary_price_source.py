@@ -1,8 +1,9 @@
 import sqlite3
-from pathlib import Path
 
 import pandas as pd
 import pytest
+
+from riskengine.db.schema.loader import schema_sql
 
 from riskengine.db.prices import (
     add_price,
@@ -14,20 +15,9 @@ from riskengine.db.prices import (
 def database(tmp_path):
     db_path = tmp_path / "source_policy.db"
 
-    schema_dir = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "riskengine"
-        / "db"
-        / "schema"
-    )
-
     connection = sqlite3.connect(db_path)
 
-    for schema_file in sorted(schema_dir.glob("*.sql")):
-        connection.executescript(
-            schema_file.read_text(encoding="utf-8")
-        )
+    connection.executescript(schema_sql())
 
     connection.execute(
         """

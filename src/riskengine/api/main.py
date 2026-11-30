@@ -5,6 +5,7 @@ import logging
 import secrets
 import os
 import sqlite3
+from threading import Lock
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, asdict
 from datetime import date
@@ -19,6 +20,7 @@ from starlette.types import Message, Receive, Scope, Send
 
 from riskengine.api.analysis_models import PerformanceResponse, RiskResponse
 from riskengine.api.cash_flows import cash_error, cash_revision, revision_digest, router as cash_router
+from riskengine.api.instrument_catalog import catalog_error, router as instrument_router
 from riskengine.api.allocation_models import AllocationResponse
 from riskengine.api.transaction_models import TransactionsResponse
 from riskengine.risk.transaction_history import HistoryDataConflict, get_transactions_history
@@ -43,24 +45,67 @@ from riskengine.risk.holdings_service import (
     get_holdings_summary, PortfolioNotFound, HoldingsInputError, HoldingsDataConflict,
 )
 
-from riskengine.db.application_writes import ApplicationWriteError, ApplicationWrites, require_no_rollback_sidecar
-from riskengine.db.lifecycle import RECEIPT_SCHEMA_VERSION, SCHEMA_VERSION
+from riskengine.db.application_writes import (
+    ApplicationWriteError, ApplicationWrites, require_no_rollback_sidecar, v3_requires_recovery,
+)
+from riskengine.db.lifecycle import (
+    CATALOG_SCHEMA_VERSION, FINANCIAL_RECEIPT_VERSIONS, SCHEMA_VERSION,
+    DatabaseLifecycleError, read_database_metadata, schema_version, validate_v3_image,
+)
 from riskengine.db.operation_receipts import DurableExecutor
 from riskengine.db.application_transactions import TransactionError, TransactionExecutor
 from riskengine.db.connection import get_read_only_connection
-from riskengine.db.maintenance_lock import application_database_ownership
+from riskengine.db.maintenance_lock import application_database_ownership, exists, pending_path, sidecars
 from riskengine.db.portfolios import MissingHistoricalPriceError, get_total_portfolio_equity
 from riskengine.db.transactions import get_net_cash_flows, has_portfolio_currency_conflict
 
 ROOT = Path(__file__).resolve().parents[3]
 logger = logging.getLogger("uvicorn.error")
+_v3_validation_lock = Lock()
+_validated_v3 = None
+
+
+def _admit_v3(connection, path, identity):
+    global _validated_v3
+    if exists(pending_path(path)) or sidecars(path):
+        raise DatabaseLifecycleError("V3 requires offline database recovery.")
+    if connection.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+        raise DatabaseLifecycleError("V3 requires rollback-journal mode.")
+    connection.execute("BEGIN")
+    try:
+        key = (path, identity, connection.execute("PRAGMA schema_version").fetchone(),
+               read_database_metadata(connection))
+        with _v3_validation_lock:
+            if _validated_v3 != key:
+                validate_v3_image(connection)
+                _validated_v3 = key
+    finally:
+        connection.rollback()
+    info = path.stat()
+    if (info.st_dev, info.st_ino) != identity:
+        raise DatabaseLifecycleError("The database changed while opening.")
 
 
 def get_connection(db_path: Path, *, read_only: Literal[True]) -> sqlite3.Connection:
     """Keep the API's existing connection entry point restricted to reads."""
     if read_only is not True:
         raise ValueError("Use the application write boundary for writable connections.")
-    return get_read_only_connection(db_path)
+    info = db_path.stat()
+    identity = (info.st_dev, info.st_ino)
+    # Inspect the on-disk V3 header before SQLite can initialize WAL sidecars.
+    if v3_requires_recovery(db_path):
+        raise HTTPException(503, "This database requires offline recovery or uses an unsupported schema.")
+    connection = get_read_only_connection(db_path)
+    try:
+        if schema_version(connection, application=True) == CATALOG_SCHEMA_VERSION:
+            _admit_v3(connection, db_path, identity)
+    except DatabaseLifecycleError as error:
+        connection.close()
+        raise HTTPException(503, "This database requires offline recovery or uses an unsupported schema.") from error
+    except BaseException:
+        connection.close()
+        raise
+    return connection
 
 
 @dataclass(frozen=True)
@@ -86,6 +131,9 @@ def select_database() -> DatabaseSelection:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    global _validated_v3
+    with _v3_validation_lock:
+        _validated_v3 = None
     previous_access = getattr(application.state, "local_access", None)
     previous_transactions = getattr(application.state, "database_transactions", None)
     previous_durable_executor = getattr(application.state, "durable_executor", None)
@@ -106,7 +154,7 @@ async def lifespan(application: FastAPI):
             if version == SCHEMA_VERSION:
                 writes.probe(identity)
                 return "upgrade_required"
-            if version != RECEIPT_SCHEMA_VERSION:
+            if version not in FINANCIAL_RECEIPT_VERSIONS:
                 return "read_only"
             target, _ = writes.probe_receipts(identity)
             require_no_rollback_sidecar(target)
@@ -153,6 +201,7 @@ class PortfolioAPI(FastAPI):
         if root_path and path.startswith(root_path + "/"):
             path = path[len(root_path):]
         cash_request = path.startswith("/api/portfolios/") and "/cash-flows/" in path + "/"
+        instrument_request = (path + "/").startswith("/api/instruments/")
         attempt = "not_started" if scope["method"] == "POST" else "unknown" if "/operations/" in path else None
         access = getattr(self.state, "local_access", None)
         if access is None:
@@ -187,7 +236,7 @@ class PortfolioAPI(FastAPI):
                 response.headers["X-RiskEngine-Context-Changed"] = "1"
                 await response(scope, receive, send)
                 return
-        cache_prefixes = ("/api/",) if access is not False else ("/api/portfolio/", "/api/portfolios/")
+        cache_prefixes = ("/api/",) if access is not False else ("/api/portfolio/", "/api/portfolios/", "/api/instruments/")
         if path != SESSION_PATH and not (path + "/").startswith(cache_prefixes):
             await super().__call__(scope, receive, send)
             return
@@ -200,15 +249,20 @@ class PortfolioAPI(FastAPI):
             nonlocal successful, replaced_response
             if replaced_response:
                 return
-            if verify_context and message["type"] == "http.response.start":
+            catalog_context = (MutableHeaders(scope=message).get("X-RiskEngine-Database-Context")
+                               if instrument_request and message["type"] == "http.response.start" else None)
+            if (verify_context or catalog_context) and message["type"] == "http.response.start":
                 try:
-                    valid_context = database_context(self.state)[0] == expected_context
+                    valid_context = database_context(self.state)[0] == (catalog_context or expected_context)
                 except OSError:
                     valid_context = False
                 if not valid_context:
                     replaced_response = True
-                    response = (cash_error(409, "stale_context", "unknown" if attempt is not None else None) if cash_request
-                                else deny(409, "The portfolio database context changed. Reload the workspace."))
+                    if instrument_request:
+                        response = catalog_error(409, "stale_context")
+                    else:
+                        response = (cash_error(409, "stale_context", "unknown" if attempt is not None else None) if cash_request
+                                    else deny(409, "The portfolio database context changed. Reload the workspace."))
                     response.headers["X-RiskEngine-Context-Changed"] = "1"
                     await response(scope, receive, send)
                     return
@@ -228,6 +282,7 @@ app = PortfolioAPI(
     lifespan=lifespan,
 )
 app.include_router(cash_router)
+app.include_router(instrument_router)
 
 
 @app.get(SESSION_PATH)
@@ -299,6 +354,12 @@ def prepare_portfolio_mutation(request: Request, payload: PreparePortfolio):
     if payload.context != context:
         raise HTTPException(409, "The portfolio database context changed. Refresh portfolios.")
     command = command_for(payload.target, payload.name, payload.currency)
+    # A configured managed location is insufficient to issue tickets for an offline-only schema.
+    try:
+        with closing(get_connection(state.database.path, read_only=True)):
+            pass
+    except (OSError, sqlite3.Error) as error:
+        raise HTTPException(503, "The managed portfolio database is unavailable.") from error
     return state.mutation_tickets.prepare((*session, identity), command)
 
 

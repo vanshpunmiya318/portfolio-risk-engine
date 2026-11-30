@@ -9,6 +9,7 @@ from threading import get_ident
 from typing import Literal, TypeVar
 
 from riskengine.db.application_writes import ApplicationWriteError, ApplicationWrites
+from riskengine.db.lifecycle import CATALOG_SCHEMA_VERSION
 
 
 Outcome = Literal["not_started", "rolled_back", "unknown", "committed"]
@@ -20,6 +21,7 @@ _data_actions = {
     sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_INSERT,
     sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_RECURSIVE,
 }
+_mutation_actions = (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE)
 
 
 class MutationRejected(ValueError):
@@ -44,26 +46,31 @@ class TransactionError(RuntimeError):
 class Transaction:
     """SQL execution and eagerly fetched rows on the calling thread."""
 
-    def __init__(self, connection: sqlite3.Connection, *, portfolio_only: bool = False):
+    def __init__(self, connection: sqlite3.Connection, *, portfolio_only: bool = False,
+                 receipt_only: bool = False, cash_only: bool = False):
         self._connection: sqlite3.Connection | None = connection
         self._owner = get_ident()
         self._failure: BaseException | None = None
         self._denied_sql = False
         self._insert_table: str | None = None
         self._portfolio_only = portfolio_only
+        self._receipt_only = receipt_only
+        self._cash_only = cash_only
         self._portfolio_statement = False
         self._selecting = False
 
     def _authorize_sql(self, action, arg1, arg2, database, trigger):
-        if self._selecting and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+        if action in _mutation_actions and (
+            self._selecting or (self._receipt_only and self._insert_table is None)
+        ):
             self._denied_sql = True
             return sqlite3.SQLITE_DENY
-        if self._portfolio_only and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+        if self._portfolio_only and action in _mutation_actions:
             if (not self._portfolio_statement or database != "main" or trigger is not None or arg1 != "portfolios"
                     or not (action == sqlite3.SQLITE_INSERT or (action == sqlite3.SQLITE_UPDATE and arg2 == "name"))):
                 self._denied_sql = True
                 return sqlite3.SQLITE_DENY
-        if self._insert_table is not None and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+        if self._insert_table is not None and action in _mutation_actions:
             if action != sqlite3.SQLITE_INSERT or arg1 != self._insert_table or database != "main" or trigger is not None:
                 self._denied_sql = True
                 return sqlite3.SQLITE_DENY
@@ -75,6 +82,8 @@ class Transaction:
         return sqlite3.SQLITE_DENY
 
     def _insert_receipted_effect(self, table: str, sql: str, parameters: Sequence) -> int:
+        if table != "cash_flows" and (self._cash_only or table != "transactions"):
+            raise TransactionError("forbidden_sql", "operation", "not_started")
         connection = self._connection
         if connection is None or get_ident() != self._owner:
             raise TransactionError("invalid_scope", "operation", "not_started")
@@ -90,6 +99,13 @@ class Transaction:
         ):
             raise TransactionError("invalid_effect", "operation", "rolled_back")
         return rows[0][0]
+
+    def _record_operation_receipt(self, parameters: Sequence) -> None:
+        self._insert_table = "operation_receipts"
+        try:
+            self.execute("INSERT INTO operation_receipts VALUES (?, ?, ?, ?, ?, ?, ?)", parameters)
+        finally:
+            self._insert_table = None
 
     def _select_for_receipts(self, sql: str, parameters: Sequence = ()) -> tuple[tuple, ...]:
         """Read-only selector for receipt grants, which disable statement caching."""
@@ -157,13 +173,15 @@ def _failure_reason(error: BaseException, phase: str, denied_sql: bool) -> str:
     return f"{phase}_failure"
 
 
-def _run(connection: sqlite3.Connection, operation: Callable[[Transaction], Result], *, portfolio_only: bool = False) -> Result:
+def _run(connection: sqlite3.Connection, operation: Callable[[Transaction], Result], *,
+         portfolio_only: bool = False, receipt_only: bool = False) -> Result:
     phase = "begin"
     scope = None
     try:
         connection.execute("BEGIN IMMEDIATE")
         phase = "operation"
-        scope = Transaction(connection, portfolio_only=portfolio_only)
+        cash_only = receipt_only and connection.execute("PRAGMA user_version").fetchone() == (CATALOG_SCHEMA_VERSION,)
+        scope = Transaction(connection, portfolio_only=portfolio_only, receipt_only=receipt_only, cash_only=cash_only)
         connection.set_authorizer(scope._authorize_sql)
         try:
             result = operation(scope)
@@ -241,7 +259,8 @@ class TransactionExecutor:
 
         return self._run_granted(operation, acquire)
 
-    def _run_granted(self, operation: Callable[[Transaction], Result], acquire, *, portfolio_only: bool = False) -> Result:
+    def _run_granted(self, operation: Callable[[Transaction], Result], acquire, *,
+                     portfolio_only: bool = False, receipt_only: bool = False) -> Result:
         if _active.get():
             raise TransactionError("nested_execution", "operation", "not_started")
         if inspect.iscoroutinefunction(operation) or inspect.isasyncgenfunction(operation):
@@ -254,7 +273,7 @@ class TransactionExecutor:
                 with acquire() as connection:
                     acquired = True
                     try:
-                        result = _run(connection, operation, portfolio_only=portfolio_only)
+                        result = _run(connection, operation, portfolio_only=portfolio_only, receipt_only=receipt_only)
                     except BaseException as error:
                         # Close outside exception propagation so close cannot mask this error.
                         primary = error

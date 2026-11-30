@@ -5,6 +5,8 @@ import sqlite3
 import pandas as pd
 import pytest
 
+from riskengine.db.schema.loader import schema_sql
+
 import riskengine.db.portfolios as portfolios
 
 
@@ -159,21 +161,9 @@ def test_tiingo_ingestion_records_requested_coverage_without_splits(
     from riskengine.db.connection import get_connection
 
     db_path = tmp_path / "tiingo_coverage.db"
-    from pathlib import Path
-
-    schema_dir = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "riskengine"
-        / "db"
-        / "schema"
-    )
 
     with sqlite3.connect(db_path) as setup_connection:
-        for schema_file in sorted(schema_dir.glob("*.sql")):
-            setup_connection.executescript(
-                schema_file.read_text(encoding="utf-8")
-            )
+        setup_connection.executescript(schema_sql())
 
     prices = pd.DataFrame(
         {
@@ -289,25 +279,13 @@ def test_tiingo_ingestion_rejects_out_of_range_prices(
 def test_tiingo_ingestion_coverage_is_idempotent(
     tmp_path, monkeypatch, returned_dates
 ):
-    from pathlib import Path
     from riskengine.ingestion import tiingo_data
     from riskengine.db.connection import get_connection
 
     db_path = tmp_path / "idempotent.db"
 
-    schema_dir = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "riskengine"
-        / "db"
-        / "schema"
-    )
-
     with sqlite3.connect(db_path) as connection:
-        for schema_file in sorted(schema_dir.glob("*.sql")):
-            connection.executescript(
-                schema_file.read_text(encoding="utf-8")
-            )
+        connection.executescript(schema_sql())
 
     dates = pd.to_datetime(returned_dates)
     n = len(dates)
@@ -408,24 +386,12 @@ def test_tiingo_ingestion_rejects_duplicate_price_dates(
 def test_tiingo_ingestion_rolls_back_when_split_insert_fails(
     tmp_path, monkeypatch
 ):
-    from pathlib import Path
     from riskengine.ingestion import tiingo_data
 
     db_path = tmp_path / "rollback.db"
 
-    schema_dir = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "riskengine"
-        / "db"
-        / "schema"
-    )
-
     with sqlite3.connect(db_path) as connection:
-        for schema_file in sorted(schema_dir.glob("*.sql")):
-            connection.executescript(
-                schema_file.read_text(encoding="utf-8")
-            )
+        connection.executescript(schema_sql())
 
         connection.execute(
             """
@@ -494,24 +460,12 @@ def test_tiingo_ingestion_rolls_back_when_split_insert_fails(
 def test_tiingo_ingestion_persists_split_and_raw_prices(
     tmp_path, monkeypatch
 ):
-    from pathlib import Path
     from riskengine.ingestion import tiingo_data
 
     db_path = tmp_path / "split_ingestion.db"
 
-    schema_dir = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "riskengine"
-        / "db"
-        / "schema"
-    )
-
     with sqlite3.connect(db_path) as connection:
-        for schema_file in sorted(schema_dir.glob("*.sql")):
-            connection.executescript(
-                schema_file.read_text(encoding="utf-8")
-            )
+        connection.executescript(schema_sql())
 
     prices = pd.DataFrame(
         {
@@ -597,20 +551,11 @@ def test_tiingo_ingestion_persists_split_and_raw_prices(
 def test_tiingo_reingestion_updates_existing_split_and_prices(
     tmp_path, monkeypatch
 ):
-    from pathlib import Path
     from riskengine.ingestion import tiingo_data
 
     db_path = tmp_path / "reingestion.db"
-    schema_dir = (
-        Path(__file__).resolve().parents[1]
-        / "src" / "riskengine" / "db" / "schema"
-    )
-
     with sqlite3.connect(db_path) as connection:
-        for schema_file in sorted(schema_dir.glob("*.sql")):
-            connection.executescript(
-                schema_file.read_text(encoding="utf-8")
-            )
+        connection.executescript(schema_sql())
 
     prices = pd.DataFrame(
         {
@@ -685,20 +630,11 @@ def test_tiingo_reingestion_updates_existing_split_and_prices(
 def test_tiingo_reingestion_preserves_other_instruments(
     tmp_path, monkeypatch
 ):
-    from pathlib import Path
     from riskengine.ingestion import tiingo_data
 
     db_path = tmp_path / "multi_instrument.db"
-    schema_dir = (
-        Path(__file__).resolve().parents[1]
-        / "src" / "riskengine" / "db" / "schema"
-    )
-
     with sqlite3.connect(db_path) as connection:
-        for schema_file in sorted(schema_dir.glob("*.sql")):
-            connection.executescript(
-                schema_file.read_text(encoding="utf-8")
-            )
+        connection.executescript(schema_sql())
 
     prices = pd.DataFrame(
         {
@@ -757,20 +693,11 @@ def test_tiingo_reingestion_preserves_other_instruments(
 def test_tiingo_reingestion_removes_obsolete_split(
     tmp_path, monkeypatch
 ):
-    from pathlib import Path
     from riskengine.ingestion import tiingo_data
 
     db_path = tmp_path / "obsolete_split.db"
-    schema_dir = (
-        Path(__file__).resolve().parents[1]
-        / "src" / "riskengine" / "db" / "schema"
-    )
-
     with sqlite3.connect(db_path) as connection:
-        for schema_file in sorted(schema_dir.glob("*.sql")):
-            connection.executescript(
-                schema_file.read_text(encoding="utf-8")
-            )
+        connection.executescript(schema_sql())
 
     prices = pd.DataFrame(
         {
@@ -829,20 +756,11 @@ def test_tiingo_reingestion_removes_obsolete_split(
 def test_tiingo_split_refresh_preserves_other_instruments(
     tmp_path, monkeypatch
 ):
-    from pathlib import Path
     from riskengine.ingestion import tiingo_data
 
     db_path = tmp_path / "split_isolation.db"
-    schema_dir = (
-        Path(__file__).resolve().parents[1]
-        / "src" / "riskengine" / "db" / "schema"
-    )
-
     with sqlite3.connect(db_path) as connection:
-        for schema_file in sorted(schema_dir.glob("*.sql")):
-            connection.executescript(
-                schema_file.read_text(encoding="utf-8")
-            )
+        connection.executescript(schema_sql())
 
     prices = pd.DataFrame(
         {
@@ -896,20 +814,11 @@ def test_tiingo_split_refresh_preserves_other_instruments(
 def test_tiingo_coverage_merges_overlapping_ranges(
     tmp_path, monkeypatch
 ):
-    from pathlib import Path
     from riskengine.ingestion import tiingo_data
 
     db_path = tmp_path / "merge_coverage.db"
-    schema_dir = (
-        Path(__file__).resolve().parents[1]
-        / "src" / "riskengine" / "db" / "schema"
-    )
-
     with sqlite3.connect(db_path) as connection:
-        for schema_file in sorted(schema_dir.glob("*.sql")):
-            connection.executescript(
-                schema_file.read_text(encoding="utf-8")
-            )
+        connection.executescript(schema_sql())
 
     def ingest(start, end):
         dates = pd.to_datetime([start, end]).unique()
@@ -957,20 +866,11 @@ def test_tiingo_coverage_merges_overlapping_ranges(
 def test_tiingo_coverage_keeps_disjoint_ranges(
     tmp_path, monkeypatch
 ):
-    from pathlib import Path
     from riskengine.ingestion import tiingo_data
 
     db_path = tmp_path / "disjoint_coverage.db"
-    schema_dir = (
-        Path(__file__).resolve().parents[1]
-        / "src" / "riskengine" / "db" / "schema"
-    )
-
     with sqlite3.connect(db_path) as connection:
-        for schema_file in sorted(schema_dir.glob("*.sql")):
-            connection.executescript(
-                schema_file.read_text(encoding="utf-8")
-            )
+        connection.executescript(schema_sql())
 
     def ingest(start, end):
         prices = pd.DataFrame(

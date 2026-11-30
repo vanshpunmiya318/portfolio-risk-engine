@@ -23,6 +23,95 @@ from test_api_database import get
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_opt_in_v3_creation_and_cli_default(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "v3"
+    monkeypatch.setattr(sys, "argv", ["lifecycle", "create", "--schema-version", "3", "--data-root", str(root)])
+    candidates = iter([bytes(16), b"d" * 16, b"d" * 16, bytes(16), b"e" * 16])
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "uuid4", lambda: SimpleNamespace(bytes=next(candidates)))
+        assert lifecycle.main() == 0
+    assert next(candidates, None) is None
+    assert "Set RISKENGINE_DB to this path" in capsys.readouterr().out
+    path = root / "portfolio.db"
+    assert lifecycle.inspect_database(path) == 3
+    with closing(get_connection(path, read_only=True)) as db:
+        metadata = lifecycle.read_database_metadata(db)
+        assert metadata == lifecycle.DatabaseMetadata(b"d" * 16, b"e" * 16)
+        for table in ("portfolios", "transactions", "cash_flows", "instruments", "instrument_listings",
+                      "instrument_provider_mappings", "operation_receipts", "instrument_catalog_receipts"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+    assert lifecycle.inspect_database(lifecycle.create_database(tmp_path / "default")) == 2
+    for unsupported in (1, 4, True, 3.0):
+        with pytest.raises(lifecycle.DatabaseLifecycleError, match="version 2 or 3"):
+            lifecycle.create_database(tmp_path / "invalid", schema=unsupported)
+    assert not (tmp_path / "invalid").exists()
+    with pytest.raises(lifecycle.DatabaseLifecycleError, match="already exists"):
+        lifecycle.create_database(root, schema=3)
+
+
+@pytest.mark.parametrize("version", [0, 1, 2, 3])
+def test_explicit_v3_adoption_preserves_history(tmp_path, version, monkeypatch):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    if version in (0, 1):
+        source = origin / "legacy.db"
+        create_schema(source)
+    else:
+        source = lifecycle.create_database(origin, schema=version)
+    with closing(get_connection(source)) as db, db:
+        if version in (0, 1):
+            db.execute(f"PRAGMA user_version={version}")
+        db.execute("INSERT INTO portfolios VALUES (11,'Existing EUR','EUR')")
+        db.execute("INSERT INTO cash_flows VALUES (21,11,'2026-01-01','DEPOSIT',1.25,'EUR','test')")
+        if version == 3:
+            db.execute("INSERT INTO instruments VALUES (91,'XNAS:ABC','Name','etf','USD',NULL,NULL,'manual')")
+            db.execute("INSERT INTO instrument_listings VALUES (91,'XNAS','ABC','ABC','Supplied','user_supplied',NULL)")
+            db.execute("INSERT INTO instrument_catalog_receipts VALUES (?, ?, ?, 1,'instrument_create',91)",
+                       (b"c" * 16, b"o" * 16, b"f" * 32))
+        if version in (2, 3):
+            prior = lifecycle.read_database_metadata(db)
+            db.execute("INSERT INTO operation_receipts VALUES (?, ?, ?,1,'cash_deposit',11,21)",
+                       (b"h" * 16, b"o" * 16, b"f" * 32))
+    original_bytes = source.read_bytes()
+    destination = tmp_path / "adopted"
+    if version == 3:
+        with pytest.raises(lifecycle.DatabaseLifecycleError, match="explicit schema version 3"):
+            lifecycle.adopt_database(source, destination)
+        assert not destination.exists()
+        candidates = iter([prior.database_id, b"n" * 16, bytes(16), b"n" * 16, prior.active_write_epoch,
+                           b"h" * 16, b"c" * 16, b"e" * 16])
+        monkeypatch.setattr(lifecycle, "uuid4", lambda: SimpleNamespace(bytes=next(candidates)))
+    target = lifecycle.adopt_database(source, destination, schema=3)
+    assert source.read_bytes() == original_bytes and lifecycle.inspect_database(target) == 3
+    with closing(get_connection(source, read_only=True)) as before, closing(get_connection(target, read_only=True)) as after:
+        lifecycle._verify_offline_rows(before, after, version, metadata_changed=True)
+        metadata = lifecycle.read_database_metadata(after)
+        if version in (2, 3):
+            assert metadata.database_id != prior.database_id and metadata.active_write_epoch != prior.active_write_epoch
+        if version == 3:
+            assert metadata == lifecycle.DatabaseMetadata(b"n" * 16, b"e" * 16)
+            assert next(candidates, None) is None
+        else:
+            assert after.execute("SELECT COUNT(*) FROM instrument_listings").fetchone() == (0,)
+
+
+def test_v3_wal_adoption_copies_latest_committed_rows(tmp_path):
+    source = lifecycle.create_database(tmp_path / "wal", schema=3)
+    with closing(get_connection(source)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        with writer:
+            writer.execute("INSERT INTO portfolios VALUES (3,'Only in WAL','USD')")
+        source_bytes = source.read_bytes()
+        wal = source.with_name(source.name + "-wal")
+        wal_bytes = wal.read_bytes()
+        target = lifecycle.adopt_database(source, tmp_path / "adopted", schema=3)
+        assert source.read_bytes() == source_bytes and wal.read_bytes() == wal_bytes
+    with closing(get_connection(target, read_only=True)) as db:
+        assert db.execute("SELECT name FROM portfolios WHERE id=3").fetchone() == ("Only in WAL",)
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+
+
 @pytest.fixture
 def source(tmp_path):
     path = tmp_path / "v1.db"
@@ -293,7 +382,8 @@ def test_persistent_backup_contention_does_not_publish(source, tmp_path, monkeyp
     ("ALTER TABLE instruments DROP COLUMN sector", "Incompatible database schema"),
     ("CREATE INDEX extra ON portfolios(currency)", "Incompatible database schema"),
     ("PRAGMA user_version=1; CREATE TRIGGER extra AFTER INSERT ON portfolios BEGIN SELECT 1; END", "Incompatible"),
-    ("PRAGMA user_version=3", "Unsupported schema version"),
+    ("PRAGMA user_version=3", "Incompatible database schema"),
+    ("PRAGMA user_version=4", "Unsupported schema version"),
     ("INSERT INTO cash_flows VALUES (1, 999, '2024-01-02', 'DEPOSIT', 1, 'USD', 'test')", "foreign-key"),
 ])
 def test_reject_bad_schema_or_integrity(source, tmp_path, sql, match):

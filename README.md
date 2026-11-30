@@ -256,7 +256,7 @@ Demo selection still takes precedence, followed by the explicit database overrid
 historical default. Writable access requires protected mode and a match between the effective
 explicit database and the opted-in managed path. Demo, historical default, and legacy-read-only
 operation stay read-only. An arbitrary explicit database remains readable under the existing API
-rules. The portfolio grant verifies managed v1 or v2 schema compatibility.
+rules. The portfolio grant verifies managed V1, V2 or V3 schema compatibility.
 The trusted startup opt-in authorizes the location. Startup creates and adopts no databases.
 
 The boundary reuses the managed directory rules outside the repository, checks resolved paths,
@@ -333,7 +333,7 @@ exactly-once guarantee and uses the existing managed database schema.
 ### Execute an application transaction
 
 The generic internal `app.state.database_transactions.run(operation)` grant remains v1-only.
-Portfolio creation and renaming use a separate v1/v2 grant. Its fixed parameterized statements
+Portfolio creation and renaming use a separate V1/V2/V3 grant. Its fixed parameterized statements
 can insert a portfolio or update its name. The protected local API verifies the request and session. The managed
 database capability verifies the startup-selected target. The executor then acquires a fresh
 connection and begins `BEGIN IMMEDIATE` before invoking the synchronous operation. Put
@@ -380,6 +380,12 @@ portfolio, amount, currency and date. For recovery, supported currencies, and
 disposable Windows verification, see the
 [cash-flow workflow and integration contract](docs/cash-flow-api.md).
 
+The protected read-only instrument catalog searches and inspects records in
+the selected database using stable decimal-string identifiers. It preserves
+inherited metadata and identifies known simulated demo records. See the
+[local catalog API](docs/instrument-catalog.md) for pagination, supported
+database modes and identity limitations.
+
 An operation is bound to a database identity, active write epoch and nonzero 16-byte
 client operation ID. Within that scope the executor permits at most one committed effect
 for a matching operation ID and canonical command. It can return a retained committed
@@ -418,10 +424,10 @@ behavior within the supported filesystem and maintenance model.
 
 #### Supported writer policy
 
-| Writer | Changes | Managed v2 policy |
+| Writer | Changes | Managed database policy |
 | --- | --- | --- |
-| Protected portfolio API | Portfolio creation and name changes | Supported through the narrow grant and process-local one-use tickets on v1 and v2 |
-| Protected cash-flow API | Append-only deposits and withdrawals using fixed durable commands | Writable v2 only, with USD or EUR portfolio currency |
+| Protected portfolio API | Portfolio creation and name changes | Narrow grant and process-local one-use tickets on V1, V2 and validated V3 |
+| Protected cash-flow API | Append-only deposits and withdrawals using fixed durable commands | Writable V2 and validated V3, with USD or EUR portfolio currency |
 | Legacy database helpers and opt-in Streamlit transaction form | Ledger writes, portfolio or instrument metadata, and price insertion | v0/v1 only. Streamlit analytics remain readable |
 | Yahoo and Tiingo ingestion, and `scripts/update_market_prices.py` | Instrument metadata and prices. Tiingo also writes corporate actions and coverage | v0/v1 only. A validated v2 market-data and corporate-action writer policy is a future dependency |
 | Demo and historical builders, and legacy schema initialization | Schema, portfolio and instrument metadata, ledger and prices, and ingestion where used | Legacy targets only. Builders refuse existing destination databases |
@@ -431,6 +437,90 @@ The legacy price updater publishes its pre-update snapshot without replacing an 
 A filename collision leaves both the prior backup and the source database intact.
 
 ### Back up, migrate, restore, or recover a managed database
+
+#### Explicit V3 lifecycle and application support
+
+Managed creation still defaults to V2. Use explicit offline migration or adoption
+to select V3. Application startup never migrates a database. Validated V3 supports
+the existing portfolio directory, financial reads, reports and read-only instrument
+catalog. The protected local application can create and rename portfolios and record
+USD or EUR deposits and withdrawals on eligible V3 targets. Select V3 without a
+write root for read-only access. Catalog changes and investment entry remain future
+work. Explicit V3 creation leaves the catalog and financial ledgers empty.
+
+V2-to-V3 migration preserves the logical database identity, active write epoch,
+existing financial effects and receipt fingerprints. Restart the app, renew the
+local session and refresh the transport context before checking or explicitly
+replaying an unresolved cash operation. Keep its original operation key, identity
+and epoch. Restore rotates the epoch and adoption also issues a new database
+identity, so original operations remain fenced even when their historical receipts
+are preserved. Regenerate report previews after restarting or changing databases.
+
+V3 public admission validates the schema, integrity and catalog at the first
+read for the selected image. It rechecks file identity, the schema cookie and
+logical metadata on subsequent reads, and validates again when those change.
+Protected writes revalidate the image under the cooperating writer reservation.
+Use offline maintenance for changes by other tools. The admission cache and
+cash-only revision do not detect arbitrary in-place edits by external writers.
+
+See [the disposable Windows CMD and browser verification procedure](docs/v3-verification.md).
+
+Run these commands from the repository root. Replace the examples with dedicated
+local paths outside the repository. Stop `dev.cmd` and all cooperating users of
+the target before migration, restore, journal recovery or acknowledgement. The
+ordinary V1-to-V2 migration command still runs without `--to-version`.
+
+```cmd
+.venv\Scripts\python.exe -m riskengine.db.lifecycle create --schema-version 3 --data-root "D:\Sandbox\V3"
+.venv\Scripts\python.exe -m riskengine.db.lifecycle inspect "D:\Sandbox\V3\portfolio.db"
+.venv\Scripts\python.exe -m riskengine.db.lifecycle adopt "D:\Sandbox\source.db" --schema-version 3 --data-root "D:\Sandbox\AdoptedV3"
+.venv\Scripts\python.exe -m riskengine.db.maintenance migrate --to-version 3 --data-root "D:\Sandbox\ExistingV2" --confirm
+.venv\Scripts\python.exe -m riskengine.db.maintenance backup --data-root "D:\Sandbox\V3"
+.venv\Scripts\python.exe -m riskengine.db.maintenance verify "D:\Sandbox\backup.riskbackup"
+.venv\Scripts\python.exe -m riskengine.db.maintenance restore "D:\Sandbox\v3-backup.riskbackup" --data-root "D:\Sandbox\V3" --confirm
+.venv\Scripts\python.exe -m riskengine.db.maintenance upgrade-and-restore "D:\Sandbox\older-backup.riskbackup" --data-root "D:\Sandbox\V3" --confirm-replace-history
+.venv\Scripts\python.exe -m riskengine.db.maintenance recover --data-root "D:\Sandbox\V3" --confirm
+.venv\Scripts\python.exe -m riskengine.db.maintenance check-active --data-root "D:\Sandbox\V3" --confirm
+```
+
+Explicit V3 adoption accepts supported legacy, V1, V2 and V3 sources. Omitting
+`--schema-version 3` for a V3 source is rejected. Adoption copies the source
+snapshot, including committed WAL data where applicable, and gives the new target
+a fresh logical identity and epoch. Same-history migration preserves both tokens.
+Restoring V2 or V3 history carries the source identity and rotates the epoch.
+Upgrading a restored V1 image creates a fresh identity and epoch. Epoch allocation
+excludes the source and displaced active epochs where present and historical
+epochs in both receipt domains. Existing receipts remain unchanged.
+
+| Verified backup | V1 target | V2 target | V3 target |
+| --- | --- | --- | --- |
+| V1 | V1 restore | Restores as V2 | Explicit upgrade-and-restore to V3 |
+| V2 | Restores as V2 | V2 restore | Explicit upgrade-and-restore to V3 |
+| V3 | Rejected | Rejected | V3 restore |
+
+Upgrade-and-restore replaces the active history. An older source can lack V3
+listings, mappings and catalog receipts. The displaced V3 history remains in the
+verified `pre-restore-*.riskbackup`, with no merge into the replacement. Migration
+also retains a verified pre-migration backup. Backup format version 1 is unchanged.
+
+Pending maintenance blocks application startup. Preserve the marker, backup,
+staging workspace and any SQLite sidecars until the outcome is verified. Use
+`recover` only for SQLite-confirmed hot rollback journals. Use `check-active`
+to acknowledge an already accepted digest. It validates the recorded version,
+backup and source evidence where required. An unknown image or missing evidence
+stays unresolved. Manually deleting the marker removes the startup guard's
+evidence of an interruption. This protocol assumes cooperating writers and a
+local filesystem. Physical power loss and manual tampering are outside the
+verified model.
+
+V2-to-V3 migration records `schema_transition: [2, 3]` and the `safety_backup`
+basename alongside the existing image hashes. V3 restore records `[3, 3]` and
+`restore_evidence` containing the retained `workspace` basename, `source_version`,
+`database_id` and new `epoch`. V3 hot-journal recovery records `recovery_evidence`
+with the preserved `directory` basename and `database` and `journal` SHA-256
+hashes. Keep these files together. Existing V1/V2 markers keep their format.
+
+#### Existing V1 and V2 maintenance workflow
 
 Run these commands from the repository root in Windows CMD. With no `--data-root`, the
 maintenance CLI uses `%LOCALAPPDATA%\Portfolio Risk Engine\portfolio.db`. An isolated root must
@@ -453,8 +543,8 @@ containing a standalone rollback-journal-format `portfolio.db` and a versioned m
 with UTC time, schema version, size and SHA-256. The local `backups` directory uses UTC
 names with random suffixes, and publication refuses collisions. Verification checks the
 manifest, digest, declared schema version, `integrity_check` and `foreign_key_check` in
-disposable storage. Format version 1 supports both v1 and v2 database images. V2 backups
-retain the identity, epoch and receipt rows unchanged. These checks establish compatibility
+disposable storage. Format version 1 supports managed V1, V2 and V3 images. V2 and V3
+backups retain the identity, epoch and receipt rows unchanged. These checks establish compatibility
 and consistency. Verification and restore
 reject archived WAL-mode images because the bundle must contain a complete database image
 without sidecars. Live WAL-mode

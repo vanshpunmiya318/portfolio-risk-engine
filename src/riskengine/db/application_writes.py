@@ -8,7 +8,7 @@ import sqlite3
 import stat
 
 from riskengine.db.lifecycle import (
-    RECEIPT_SCHEMA_VERSION,
+    CATALOG_SCHEMA_VERSION, FINANCIAL_RECEIPT_VERSIONS,
     SCHEMA_VERSION,
     DatabaseLifecycleError,
     _database_files,
@@ -16,6 +16,7 @@ from riskengine.db.lifecycle import (
     _validate,
     managed_database_path,
     validate_structure,
+    validate_v3_application_structure, validate_v3_image,
 )
 
 
@@ -66,6 +67,17 @@ def require_no_rollback_sidecar(database: Path) -> None:
     # During process exit, SQLite can release the ownership and data locks
     # separately. A live journal can become hot after the read-only probe.
     raise ApplicationWriteError("lock_contention")
+
+
+def v3_requires_recovery(database: Path) -> bool:
+    """Reject unexpected V3 journal state before SQLite can create WAL sidecars."""
+    with database.open("rb") as stream:
+        header = stream.read(64)
+    if len(header) != 64 or int.from_bytes(header[60:64], "big") != CATALOG_SCHEMA_VERSION:
+        return False
+    from riskengine.db.maintenance_lock import exists, pending_path, sidecars
+
+    return header[18:20] != b"\x01\x01" or exists(pending_path(database)) or bool(sidecars(database))
 
 
 @dataclass(frozen=True, init=False)
@@ -161,6 +173,8 @@ class ApplicationWrites:
             # Windows Path equality folds case, including on case-sensitive directories.
             if str(self.selected) != str(path) and self._identity(self.selected) != identity:
                 raise ApplicationWriteError("file_identity")
+            if v3_requires_recovery(path):
+                raise ApplicationWriteError("recovery_required")
             try:
                 with _closing(sqlite3.connect(
                     path.as_uri() + "?mode=ro", uri=True, timeout=BUSY_TIMEOUT_SECONDS, **_TRANSACTION_OPTIONS,
@@ -186,35 +200,39 @@ class ApplicationWrites:
 
     def _connect_receipts(self, identity=None):
         """Private grant for the receipt engine. Reauthorize each effect statement."""
-        return self._connect(identity, _validate_receipt_database, cached_statements=0)
+        return self._connect(identity, _validate_receipt_database, probe=_probe_receipt_database, cached_statements=0)
 
     def probe_receipts(self, identity):
         """Check receipt write eligibility without opening a writable connection."""
-        return self._probe(identity, _validate_receipt_database)
+        return self._probe(identity, _probe_receipt_database)
 
     def _probe_portfolios(self, identity):
-        return self._probe(identity, self._validate_portfolios)
+        return self._probe(identity, lambda db: self._validate_portfolios(db, advisory=True))
 
     def _connect_portfolios(self, identity):
-        return self._connect(identity, self._validate_portfolios, cached_statements=0)
+        return self._connect(identity, self._validate_portfolios,
+                             probe=self._validate_portfolio_advisory, cached_statements=0)
 
-    def _validate_portfolios(self, connection):
-        if connection.execute("PRAGMA user_version").fetchone() == (RECEIPT_SCHEMA_VERSION,):
-            _validate_receipt_database(connection)
+    def _validate_portfolio_advisory(self, connection):
+        self._validate_portfolios(connection, advisory=True)
+
+    def _validate_portfolios(self, connection, *, advisory=False):
+        if connection.execute("PRAGMA user_version").fetchone()[0] in FINANCIAL_RECEIPT_VERSIONS:
+            _validate_receipt_database(connection, advisory=advisory)
         else:
             self._validate(connection)
 
     @contextmanager
-    def _connect(self, expected_identity, validate, **options) -> Iterator[sqlite3.Connection]:
+    def _connect(self, expected_identity, validate, *, probe=None, **options) -> Iterator[sqlite3.Connection]:
         from riskengine.db.maintenance_lock import application_database_ownership
 
         # Serialize cooperating writers before probing for hot journals. Keep
         # the reservation until the data connection has committed or closed.
         with application_database_ownership(self._target(), writer=True):
-            yield from self._open_connection(expected_identity, validate, **options)
+            yield from self._open_connection(expected_identity, validate, probe=probe, **options)
 
-    def _open_connection(self, expected_identity, validate, **options) -> Iterator[sqlite3.Connection]:
-        path, identity = self._probe(expected_identity, validate)
+    def _open_connection(self, expected_identity, validate, *, probe=None, **options) -> Iterator[sqlite3.Connection]:
+        path, identity = self._probe(expected_identity, probe or validate)
         connection = None
         try:
             try:
@@ -241,15 +259,27 @@ class ApplicationWrites:
                 connection.close()
 
 
-def _validate_receipt_database(connection: sqlite3.Connection) -> None:
+def _probe_receipt_database(connection: sqlite3.Connection) -> None:
+    _validate_receipt_database(connection, advisory=True)
+
+
+def _validate_receipt_database(connection: sqlite3.Connection, *, advisory: bool = False) -> None:
     version, = connection.execute("PRAGMA user_version").fetchone()
     if version == 0:
         raise ApplicationWriteError("legacy_schema")
     if version == SCHEMA_VERSION:
         raise ApplicationWriteError("schema_version")
-    if version != RECEIPT_SCHEMA_VERSION:
+    if version not in FINANCIAL_RECEIPT_VERSIONS:
         raise ApplicationWriteError("incompatible_schema")
     try:
-        _validate(connection)
+        if version == CATALOG_SCHEMA_VERSION:
+            if advisory:
+                validate_v3_application_structure(connection)
+            else:
+                if connection.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                    raise DatabaseLifecycleError("Unexpected journal mode for V3.")
+                validate_v3_image(connection)
+        else:
+            _validate(connection)
     except DatabaseLifecycleError as error:
         raise ApplicationWriteError("incompatible_schema") from error
