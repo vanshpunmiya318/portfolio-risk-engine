@@ -1,4 +1,4 @@
-"""Protected local catalog reads, with no catalog or provider writes."""
+"""Protected local catalog reads."""
 
 from contextlib import closing, contextmanager
 import hashlib
@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from riskengine.api.catalog_creation import REVISION_HEADER, catalog_revision
 from riskengine.db.instruments import get_catalog_record, search_catalog
 from riskengine.db.lifecycle import CATALOG_SCHEMA_VERSION, DatabaseLifecycleError, schema_version, validate_structure
 from riskengine.db.maintenance_lock import sidecars
@@ -211,6 +212,8 @@ def list_instruments(request: Request, response: Response):
             instruments = [instrument(row) for row in rows[:limit]]
             payload = f"v1.{context}.{instruments[-1].id}" if len(rows) > limit else None
             next_cursor = f"{payload}.{cursor_signature(key, payload, query)}" if payload else None
+            if v3:
+                response.headers[REVISION_HEADER] = catalog_revision(connection, context)
         response.headers[CONTEXT_HEADER] = context
         return CatalogPage(instruments=instruments, next_cursor=next_cursor, context=context)
     except (CatalogFailure, DatabaseLifecycleError, HTTPException, OSError, sqlite3.Error, UnicodeError) as error:
@@ -229,6 +232,8 @@ def instrument_detail(instrument_id: str, request: Request, response: Response):
             if row is None:
                 raise CatalogFailure(404, "instrument_not_found")
             record = instrument(row)
+            if v3:
+                response.headers[REVISION_HEADER] = catalog_revision(connection, context)
         response.headers[CONTEXT_HEADER] = context
         return CatalogDetail(instrument=record, context=context)
     except (CatalogFailure, DatabaseLifecycleError, HTTPException, OSError, sqlite3.Error, UnicodeError) as error:

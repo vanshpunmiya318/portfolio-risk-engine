@@ -15,6 +15,7 @@ from riskengine.db.lifecycle import (
     _source_identity,
     _validate,
     managed_database_path,
+    read_database_metadata,
     validate_structure,
     validate_v3_application_structure, validate_v3_image,
 )
@@ -78,6 +79,15 @@ def v3_requires_recovery(database: Path) -> bool:
     from riskengine.db.maintenance_lock import exists, pending_path, sidecars
 
     return header[18:20] != b"\x01\x01" or exists(pending_path(database)) or bool(sidecars(database))
+
+
+def _require_catalog_header(database: Path) -> None:
+    # Reject unsupported WAL images before SQLite can open them and create sidecars.
+    with database.open("rb") as stream:
+        header = stream.read(64)
+    if (len(header) != 64 or header[:16] != b"SQLite format 3\x00"
+            or int.from_bytes(header[60:64], "big") != CATALOG_SCHEMA_VERSION):
+        raise ApplicationWriteError("incompatible_schema")
 
 
 @dataclass(frozen=True, init=False)
@@ -164,7 +174,7 @@ class ApplicationWrites:
             raise ApplicationWriteError("ineligible_target")
         return path
 
-    def _probe(self, expected_identity, validate):
+    def _probe(self, expected_identity, validate, *, catalog_only=False):
         path = self._target()
         try:
             identity = self._identity(path)
@@ -173,6 +183,8 @@ class ApplicationWrites:
             # Windows Path equality folds case, including on case-sensitive directories.
             if str(self.selected) != str(path) and self._identity(self.selected) != identity:
                 raise ApplicationWriteError("file_identity")
+            if catalog_only:
+                _require_catalog_header(path)
             if v3_requires_recovery(path):
                 raise ApplicationWriteError("recovery_required")
             try:
@@ -201,6 +213,23 @@ class ApplicationWrites:
     def _connect_receipts(self, identity=None):
         """Private grant for the receipt engine. Reauthorize each effect statement."""
         return self._connect(identity, _validate_receipt_database, probe=_probe_receipt_database, cached_statements=0)
+
+    def _connect_catalog(self, identity):
+        return self._connect(identity, _validate_catalog_database,
+                             probe=_probe_catalog_database, catalog_only=True, cached_statements=0)
+
+    def probe_catalog(self, identity):
+        """Return validated metadata for advisory catalog availability."""
+        metadata = None
+
+        def validate(connection):
+            nonlocal metadata
+            connection.execute("BEGIN")
+            _validate_catalog_database(connection)
+            metadata = read_database_metadata(connection)
+
+        self._probe(identity, validate, catalog_only=True)
+        return metadata
 
     def probe_receipts(self, identity):
         """Check receipt write eligibility without opening a writable connection."""
@@ -231,8 +260,12 @@ class ApplicationWrites:
         with application_database_ownership(self._target(), writer=True):
             yield from self._open_connection(expected_identity, validate, probe=probe, **options)
 
-    def _open_connection(self, expected_identity, validate, *, probe=None, **options) -> Iterator[sqlite3.Connection]:
-        path, identity = self._probe(expected_identity, probe or validate)
+    def _open_connection(self, expected_identity, validate, *, probe=None, catalog_only=False,
+                         **options) -> Iterator[sqlite3.Connection]:
+        if catalog_only:
+            path, identity = self._probe(expected_identity, probe or validate, catalog_only=True)
+        else:
+            path, identity = self._probe(expected_identity, probe or validate)
         connection = None
         try:
             try:
@@ -261,6 +294,19 @@ class ApplicationWrites:
 
 def _probe_receipt_database(connection: sqlite3.Connection) -> None:
     _validate_receipt_database(connection, advisory=True)
+
+
+def _probe_catalog_database(connection: sqlite3.Connection) -> None:
+    try:
+        validate_v3_application_structure(connection)
+    except DatabaseLifecycleError as error:
+        raise ApplicationWriteError("incompatible_schema") from error
+
+
+def _validate_catalog_database(connection: sqlite3.Connection) -> None:
+    if connection.execute("PRAGMA user_version").fetchone() != (CATALOG_SCHEMA_VERSION,):
+        raise ApplicationWriteError("incompatible_schema")
+    _validate_receipt_database(connection)
 
 
 def _validate_receipt_database(connection: sqlite3.Connection, *, advisory: bool = False) -> None:

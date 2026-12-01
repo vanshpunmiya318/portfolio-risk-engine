@@ -11,6 +11,9 @@ import { PortfolioProvider, usePortfolios } from './PortfolioProvider';
 import { PortfolioControls } from './PortfolioControls';
 import { CashProvider, useCashWorkspace } from './CashProvider';
 import { CashNotice } from './components/CashEntry';
+import { CatalogProvider } from './CatalogProvider';
+import { CatalogNotice } from './components/CatalogRegistration';
+import { Instruments } from './pages/Instruments';
 
 const pages = [
   { path: '/overview', title: 'Overview', Page: Overview },
@@ -21,16 +24,19 @@ const pages = [
   { path: '/portfolio-allocation', title: 'Portfolio Allocation', Page: PortfolioAllocation },
   { path: '/reports', title: 'Reports', Page: Reports },
 ];
+const navigation = [...pages, { path: '/instruments', title: 'Instruments' }];
 
 export function App() {
-  return <PortfolioProvider configured={import.meta.env.VITE_PORTFOLIO_ID}><CashProvider><Workspace /></CashProvider></PortfolioProvider>;
+  return <PortfolioProvider configured={import.meta.env.VITE_PORTFOLIO_ID}><CashProvider><CatalogProvider>
+    <Workspace />
+  </CatalogProvider></CashProvider></PortfolioProvider>;
 }
 
 function Workspace() {
   const location = useLocation();
   const { active, directory, loading, error } = usePortfolios();
   const cash = useCashWorkspace();
-  const title = pages.find((page) => page.path === location.pathname)?.title ?? 'Page not found';
+  const title = navigation.find((page) => page.path === location.pathname)?.title ?? 'Page not found';
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main-content">Skip to content</a>
@@ -41,7 +47,7 @@ function Workspace() {
         </NavLink>
         <p className="nav-label">Workspace</p>
         <nav aria-label="Main navigation" className="page-nav">
-          {pages.map((page, index) => (
+          {navigation.map((page, index) => (
             <NavLink key={page.path} to={page.path} onFocus={event => event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })}>
               <span className="nav-number" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
               {page.title}
@@ -60,8 +66,10 @@ function Workspace() {
         <main id="main-content" tabIndex={-1}>
           <PortfolioControls />
           <CashNotice />
+          <CatalogNotice />
           <Routes>
             <Route path="/" element={<Navigate to="/overview" replace />} />
+            <Route path="/instruments" element={<Instruments />} />
             {pages.map(({ path, title: pageTitle, Page }) => <Route key={path} path={path} element={active
               ? <div hidden={!!error}>
                   <Page key={JSON.stringify([directory?.context, active.id])} portfolioId={active.id}

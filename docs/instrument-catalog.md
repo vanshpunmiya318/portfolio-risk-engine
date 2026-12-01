@@ -2,8 +2,12 @@
 
 The catalog searches the selected Portfolio Risk Engine database. Its results
 describe stored records and do not establish trade eligibility or independently
-verify a listing. Search is local only. Catalog creation, provider discovery,
-provider assignment, listing verification and investment entry are future work.
+verify a listing. Search is local only. The application exposes catalog reads
+and protected manual registration on eligible managed V3 databases. Registration
+does not create a holding or provide market data. See the
+[creation and reconciliation API](instrument-catalog-creation-api.md) and
+[internal command contract](instrument-catalog-commands.md).
+The React [Instruments workspace](instrument-workspace.md) uses these routes.
 
 ## Requests and responses
 
@@ -97,5 +101,7 @@ recovery on a catalog read. Retry after an active writer finishes or use the
 existing offline maintenance workflow for an unresolved database condition.
 The endpoint makes no provider calls.
 
-Catalog mutations and catalog receipt lookup remain unavailable. See
-[the V3 schema and corporate-action design](instrument-catalog-v3-proposal.md).
+V3 list and detail responses also include `X-RiskEngine-Catalog-Revision`.
+Compare it with the first page's revision and restart search if it changes.
+Earlier schemas retain their existing response shape and headers. See the
+[creation API refresh contract](instrument-catalog-creation-api.md#refresh-and-client-pending-evidence).

@@ -448,8 +448,11 @@ upgraded through explicit offline migration. Application startup never migrates 
 the existing portfolio directory, financial reads, reports and read-only instrument
 catalog. The protected local application can create and rename portfolios and record
 USD or EUR deposits and withdrawals on eligible V3 targets. Select V3 without a
-write root for read-only access. Catalog changes and investment entry remain future
-work. Fresh V3 creation leaves the catalog and financial ledgers empty.
+write root for read-only access. The Instruments page browses the entire catalog
+and supports manual registration through the protected API on eligible targets.
+Provider assignment and investment entry remain future work. Fresh V3 creation
+leaves the catalog and financial ledgers empty.
+See the [catalog workspace and disposable verification](docs/instrument-workspace.md).
 
 V2-to-V3 migration preserves the logical database identity, active write epoch,
 existing financial effects and receipt fingerprints. Restart the app, renew the

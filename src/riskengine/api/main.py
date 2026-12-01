@@ -20,6 +20,7 @@ from starlette.types import Message, Receive, Scope, Send
 
 from riskengine.api.analysis_models import PerformanceResponse, RiskResponse
 from riskengine.api.cash_flows import cash_error, cash_revision, revision_digest, router as cash_router
+from riskengine.api.catalog_creation import is_catalog_operation, mutation_error, router as catalog_creation_router
 from riskengine.api.instrument_catalog import catalog_error, router as instrument_router
 from riskengine.api.allocation_models import AllocationResponse
 from riskengine.api.transaction_models import TransactionsResponse
@@ -138,6 +139,7 @@ async def lifespan(application: FastAPI):
     previous_transactions = getattr(application.state, "database_transactions", None)
     previous_durable_executor = getattr(application.state, "durable_executor", None)
     previous_probe = getattr(application.state, "probe_cash_writes", None)
+    previous_catalog_writes = getattr(application.state, "catalog_writes", None)
     access = load_local_access()
     selection = select_database()
     with application_database_ownership(selection.path):
@@ -148,6 +150,7 @@ async def lifespan(application: FastAPI):
             data_root=os.environ.get("RISKENGINE_WRITE_DATA_ROOT"),
         )
         application.state.database_transactions = TransactionExecutor(writes)
+        application.state.catalog_writes = writes
         def probe_cash_writes(identity, version):
             if not writes.managed or writes.denial_reason:
                 return "read_only"
@@ -179,6 +182,7 @@ async def lifespan(application: FastAPI):
             application.state.database_transactions = previous_transactions
             application.state.durable_executor = previous_durable_executor
             application.state.probe_cash_writes = previous_probe
+            application.state.catalog_writes = previous_catalog_writes
 
 
 def database_context(state) -> tuple[str, tuple[int, int]]:
@@ -202,10 +206,12 @@ class PortfolioAPI(FastAPI):
             path = path[len(root_path):]
         cash_request = path.startswith("/api/portfolios/") and "/cash-flows/" in path + "/"
         instrument_request = (path + "/").startswith("/api/instruments/")
+        catalog_operation = is_catalog_operation(path, scope["method"])
         attempt = "not_started" if scope["method"] == "POST" else "unknown" if "/operations/" in path else None
         access = getattr(self.state, "local_access", None)
         if access is None:
             response = (cash_error(503, "storage_unavailable", attempt) if cash_request
+                        else mutation_error(503, "storage_unavailable", attempt) if catalog_operation
                         else deny(503, "Local API is not initialized. Start with dev.cmd."))
             await response(scope, receive, send)
             return
@@ -216,10 +222,14 @@ class PortfolioAPI(FastAPI):
                 if cash_request:
                     status = rejection.status_code
                     rejection = cash_error(status, "session_required" if status == 401 else "request_denied", attempt)
+                elif catalog_operation:
+                    status = rejection.status_code
+                    rejection = mutation_error(status, "session_required" if status == 401 else "request_denied", attempt)
                 await rejection(scope, receive, send)
                 return
         elif scope["method"] not in {"GET", "HEAD"}:
             response = (cash_error(403, "read_only", attempt) if cash_request
+                        else mutation_error(403, "read_only", attempt) if catalog_operation
                         else deny(403, "Legacy API mode is read-only."))
             await response(scope, receive, send)
             return
@@ -258,7 +268,9 @@ class PortfolioAPI(FastAPI):
                     valid_context = False
                 if not valid_context:
                     replaced_response = True
-                    if instrument_request:
+                    if catalog_operation:
+                        response = mutation_error(409, "stale_context", "unknown" if attempt is not None else None)
+                    elif instrument_request:
                         response = catalog_error(409, "stale_context")
                     else:
                         response = (cash_error(409, "stale_context", "unknown" if attempt is not None else None) if cash_request
@@ -282,6 +294,7 @@ app = PortfolioAPI(
     lifespan=lifespan,
 )
 app.include_router(cash_router)
+app.include_router(catalog_creation_router)
 app.include_router(instrument_router)
 
 

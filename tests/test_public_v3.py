@@ -62,8 +62,8 @@ def test_fresh_default_v3_public_workflow(tmp_path, monkeypatch):
         assert len(history["external_cash_flows"]) == 2
         assert history["trades"] == []
         assert call(port, cookie, "/api/instruments")[2]["instruments"] == []
-        for route in ("/api/instruments", "/api/portfolios/1/transactions"):
-            assert call(port, cookie, route, "POST", {})[0] == 405
+        assert call(port, cookie, "/api/instruments", "POST", {})[2]["reason"] == "invalid_binding"
+        assert call(port, cookie, "/api/portfolios/1/transactions", "POST", {})[0] == 405
         report = call(port, cookie, REPORT, **REV_HEADERS)
         assert report[0] == 200
         assert report[2]["status"] == "partial"
