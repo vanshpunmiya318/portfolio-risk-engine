@@ -20,7 +20,7 @@ from riskengine.db.application_transactions import Outcome, TransactionError
 from riskengine.db.application_writes import ApplicationWriteError
 from riskengine.db.cash_commands import CASH_DEPOSIT, CASH_WITHDRAWAL, recorded_cash_summary
 from riskengine.db.lifecycle import (
-    DatabaseLifecycleError, FINANCIAL_RECEIPT_VERSIONS, read_database_metadata, schema_version,
+    DatabaseLifecycleError, FINANCIAL_RECEIPT_VERSIONS, RECEIPT_READ_VERSIONS, read_database_metadata, schema_version,
 )
 
 
@@ -205,7 +205,7 @@ def revision_digest(*parts):
 def cash_revision(connection, portfolio_id, context, identity):
     """Describe a portfolio's cash history in the caller's read snapshot."""
     binding = context
-    if schema_version(connection, application=True) in FINANCIAL_RECEIPT_VERSIONS:
+    if schema_version(connection, application=True) in RECEIPT_READ_VERSIONS:
         metadata = read_database_metadata(connection)
         binding = (identity, metadata.database_id.hex(), metadata.active_write_epoch.hex())
     count, = connection.execute(

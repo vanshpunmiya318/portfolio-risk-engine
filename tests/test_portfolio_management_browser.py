@@ -328,6 +328,59 @@ def test_browser_empty_read_only_database(managed, monkeypatch, tmp_path):
         assert js("document.querySelector('form[aria-label=\"Create portfolio\"]') === null")
 
 
+def test_browser_managed_v4_reads_and_capabilities(monkeypatch, tmp_path):
+    from riskengine.db import lifecycle, maintenance
+    from test_catalog_browser import CatalogTab, select
+    from test_database_private_v4 import populate
+
+    root = tmp_path / "managed-v4"
+    path = lifecycle.create_database(root)
+    populate(path, ((19, 1, "2025-12-05", 2.0),))
+    maintenance.migrate_database(root, to_version=4)
+    select(path, monkeypatch)
+    monkeypatch.setenv("RISKENGINE_WRITE_DATA_ROOT", str(root))
+    before = path.read_bytes()
+    with serving(monkeypatch) as port, browser(tmp_path, port) as (cdp, js):
+        tab = CatalogTab(cdp, js)
+        cdp("Page.addScriptToEvaluateOnNewDocument", {"source": """
+          window.runtimeFailures = [];
+          window.addEventListener('error', e => window.runtimeFailures.push(e.message));
+          window.addEventListener('unhandledrejection', e => window.runtimeFailures.push(String(e.reason)));
+        """})
+        tab.start("overview")
+        tab.text("Read-only database.")
+        tab.text("Fixture")
+        assert js("!document.querySelector('form[aria-label=\"Create portfolio\"]')")
+        context = js("fetch('/api/portfolios').then(r=>r.json()).then(x=>x.context)")
+        assert isinstance(context, str) and len(context) == 64
+        tab.navigate("/holdings")
+        tab.wait("location.pathname==='/holdings' && document.querySelector('h1')?.textContent==='Holdings'")
+        tab.text("XLE")
+        tab.navigate("/transactions")
+        tab.wait("location.pathname==='/transactions' && document.querySelector('h1')?.textContent==='Transactions'")
+        tab.text("XLE")
+        tab.wait("[...document.querySelectorAll('button')].some(b=>b.textContent==='Record cash movement'&&b.disabled)")
+        assert js("!document.querySelector('form[aria-label=\"Cash movement details\"]')")
+        tab.navigate("/instruments")
+        tab.wait("location.pathname==='/instruments' && document.querySelector('h1')?.textContent==='Instruments'")
+        tab.text("XLE")
+        assert js("![...document.querySelectorAll('button')].some(b=>b.textContent==='Start registration')")
+        assert js("""fetch('/api/instruments/1').then(r=>r.json())
+                     .then(x=>x.instrument.display_symbol ?? x.instrument.ticker)""") == "XLE"
+        for width, theme in ((1440, "light"), (375, "dark")):
+            cdp("Emulation.setDeviceMetricsOverride",
+                {"width": width, "height": 850, "deviceScaleFactor": 1, "mobile": False})
+            js(f"document.querySelector('input[name=theme][value={theme}]').click()")
+            tab.wait(f"document.documentElement.dataset.theme==='{theme}'")
+            assert js("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        tab.navigate("/reports")
+        tab.text("Download preview JSON")
+        assert js("""fetch('/api/portfolios/1/report/export?format=json')
+                     .then(r=>r.ok && r.headers.get('content-disposition').includes('attachment'))""")
+        assert js("window.runtimeFailures") == []
+    assert path.read_bytes() == before
+
+
 def rename_in_browser(js, name):
     js(f"""(() => {{
         const details = document.querySelector('.portfolio-management');

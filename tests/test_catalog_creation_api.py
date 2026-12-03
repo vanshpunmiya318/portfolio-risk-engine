@@ -162,7 +162,7 @@ def test_protection_and_strict_transport(image, monkeypatch):
 @pytest.mark.parametrize(("kind", "reason", "schema"), [
     ("v0", "unsupported_schema", 0), ("v1", "unsupported_schema", 1), ("v2", "upgrade_required", 2),
     ("read_only", "ineligible_target", 3), ("demo", "read_only", 0),
-    ("invalid", "unsupported_schema", 3), ("future", "unsupported_schema", 4),
+    ("invalid", "unsupported_schema", 3), ("future", "unsupported_schema", 5),
 ])
 def test_unavailable_images(tmp_path, image, monkeypatch, kind, reason, schema):
     if kind == "v0":
@@ -182,7 +182,7 @@ def test_unavailable_images(tmp_path, image, monkeypatch, kind, reason, schema):
     elif kind == "invalid":
         seed(image, "INSERT INTO instruments VALUES (1,'XNAS:Bad','Broken','etf','USD',NULL,NULL,'manual')")
     elif kind == "future":
-        seed(image, "PRAGMA user_version=4")
+        seed(image, "PRAGMA user_version=5")
     before = image.read_bytes()
     with serving(monkeypatch) as port:
         cookie = issue_cookie(port)

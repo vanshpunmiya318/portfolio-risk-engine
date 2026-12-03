@@ -107,20 +107,24 @@ require('node:module').syncBuiltinESMExports();
 
   const healthy = join(project, 'healthy.db');
   const empty = join(project, 'empty.db');
+  const v4 = join(project, 'read-only-v4.db');
   const missing = join(project, 'missing.db');
   const malformed = join(project, 'malformed.db');
   writeFileSync(malformed, 'not a SQLite database');
   const env = { ...process.env, PYTHONPATH: join(project, 'src'), RISKENGINE_DEMO: '0',
     LAUNCHER_TEST_OPENER: opener, NODE_OPTIONS: `--require "${bridge.replaceAll('\\', '/')}"` };
   execFileSync(join(project, '.venv', 'Scripts', 'python.exe'), ['-B', '-c', [
-    'import sqlite3, sys',
+    'import shutil, sqlite3, sys',
     'from contextlib import closing',
     'from riskengine.db.schema.loader import create_schema',
+    'from riskengine.db.private_v4 import private_v4_image',
     'create_schema(sys.argv[1])',
     'create_schema(sys.argv[2])',
     'with closing(sqlite3.connect(sys.argv[1])) as connection, connection:',
     "    connection.execute(\"INSERT INTO portfolios VALUES (1, 'Test', 'USD')\")",
-  ].join('\n'), healthy, empty], { cwd: project, env });
+    'with private_v4_image() as image:',
+    '    shutil.copyfile(image, sys.argv[3])',
+  ].join('\n'), healthy, empty, v4], { cwd: project, env });
   const data = join(project, 'data');
   mkdirSync(data);
   for (const name of ['historical_portfolio.db', 'demo_portfolio.db']) {
@@ -299,6 +303,9 @@ if timeout_mode := os.environ.get("LAUNCHER_TEST_TIMEOUT"):
   });
   await t.test('valid empty database starts and shuts down cleanly', async () => {
     await startsAndStops(empty);
+  });
+  await t.test('valid V4 database passes readiness and shuts down cleanly', async () => {
+    await startsAndStops(v4, {}, 'override');
   });
 
   await t.test('successful dispatch and exchange without cookie confirmation time out and permit restart', async () => {

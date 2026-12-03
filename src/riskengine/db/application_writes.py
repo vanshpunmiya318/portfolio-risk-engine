@@ -8,7 +8,8 @@ import sqlite3
 import stat
 
 from riskengine.db.lifecycle import (
-    CATALOG_SCHEMA_VERSION, FINANCIAL_RECEIPT_VERSIONS,
+    CATALOG_READ_VERSIONS, CATALOG_SCHEMA_VERSION, FINANCIAL_RECEIPT_VERSIONS,
+    PRIVATE_PROJECTION_SCHEMA_VERSION,
     SCHEMA_VERSION,
     DatabaseLifecycleError,
     _database_files,
@@ -16,6 +17,7 @@ from riskengine.db.lifecycle import (
     _validate,
     managed_database_path,
     read_database_metadata,
+    validate_offline_image,
     validate_structure,
     validate_v3_application_structure, validate_v3_image,
 )
@@ -71,22 +73,24 @@ def require_no_rollback_sidecar(database: Path) -> None:
 
 
 def v3_requires_recovery(database: Path) -> bool:
-    """Reject unexpected V3 journal state before SQLite can create WAL sidecars."""
+    """Reject unexpected V3/V4 journal state before opening SQLite."""
     with database.open("rb") as stream:
         header = stream.read(64)
-    if len(header) != 64 or int.from_bytes(header[60:64], "big") != CATALOG_SCHEMA_VERSION:
+    if len(header) != 64 or int.from_bytes(header[60:64], "big") not in CATALOG_READ_VERSIONS:
         return False
     from riskengine.db.maintenance_lock import exists, pending_path, sidecars
 
     return header[18:20] != b"\x01\x01" or exists(pending_path(database)) or bool(sidecars(database))
 
 
-def _require_catalog_header(database: Path) -> None:
+def _require_catalog_header(database: Path, *, read_only: bool = False) -> None:
     # Reject unsupported WAL images before SQLite can open them and create sidecars.
     with database.open("rb") as stream:
         header = stream.read(64)
     if (len(header) != 64 or header[:16] != b"SQLite format 3\x00"
-            or int.from_bytes(header[60:64], "big") != CATALOG_SCHEMA_VERSION):
+            or int.from_bytes(header[60:64], "big") not in (
+                CATALOG_READ_VERSIONS if read_only else (CATALOG_SCHEMA_VERSION,)
+            )):
         raise ApplicationWriteError("incompatible_schema")
 
 
@@ -307,6 +311,16 @@ def _validate_catalog_database(connection: sqlite3.Connection) -> None:
     if connection.execute("PRAGMA user_version").fetchone() != (CATALOG_SCHEMA_VERSION,):
         raise ApplicationWriteError("incompatible_schema")
     _validate_receipt_database(connection)
+
+
+def _validate_receipt_lookup(connection: sqlite3.Connection, *, catalog: bool = False) -> None:
+    if connection.execute("PRAGMA user_version").fetchone() == (PRIVATE_PROJECTION_SCHEMA_VERSION,):
+        try:
+            validate_offline_image(connection)
+        except DatabaseLifecycleError as error:
+            raise ApplicationWriteError("incompatible_schema") from error
+    else:
+        (_validate_catalog_database if catalog else _validate_receipt_database)(connection)
 
 
 def _validate_receipt_database(connection: sqlite3.Connection, *, advisory: bool = False) -> None:

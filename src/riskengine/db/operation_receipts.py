@@ -13,7 +13,7 @@ from typing import Literal
 
 from riskengine.db.application_transactions import Transaction, TransactionError, TransactionExecutor
 from riskengine.db.application_writes import (
-    BUSY_TIMEOUT_SECONDS, ApplicationWriteError, ApplicationWrites, _validate_receipt_database, v3_requires_recovery,
+    BUSY_TIMEOUT_SECONDS, ApplicationWriteError, ApplicationWrites, _validate_receipt_lookup, v3_requires_recovery,
 )
 from riskengine.db.lifecycle import DatabaseLifecycleError, DatabaseMetadata
 from riskengine.db.maintenance_lock import database_ownership
@@ -204,7 +204,7 @@ class DurableExecutor:
                     if self._writes._identity(path) != identity:
                         raise ApplicationWriteError("file_identity")
                     db.execute("BEGIN")
-                    _validate_receipt_database(db)
+                    _validate_receipt_lookup(db)
                     if self._reauthorize is not None:
                         self._reauthorize()
 

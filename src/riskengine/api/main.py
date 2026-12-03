@@ -50,7 +50,8 @@ from riskengine.db.application_writes import (
     ApplicationWriteError, ApplicationWrites, require_no_rollback_sidecar, v3_requires_recovery,
 )
 from riskengine.db.lifecycle import (
-    CATALOG_SCHEMA_VERSION, FINANCIAL_RECEIPT_VERSIONS, SCHEMA_VERSION,
+    CATALOG_SCHEMA_VERSION, FINANCIAL_RECEIPT_VERSIONS,
+    PRIVATE_PROJECTION_SCHEMA_VERSION, SCHEMA_VERSION,
     DatabaseLifecycleError, read_database_metadata, schema_version, validate_v3_image,
 )
 from riskengine.db.operation_receipts import DurableExecutor
@@ -87,6 +88,31 @@ def _admit_v3(connection, path, identity):
         raise DatabaseLifecycleError("The database changed while opening.")
 
 
+def _admit_v4(connection, path, original):
+    from riskengine.db.private_v4 import validate_private_v4_image
+
+    global _validated_v4
+    if exists(pending_path(path)) or sidecars(path):
+        raise DatabaseLifecycleError("V4 requires offline database recovery.")
+    connection.execute("BEGIN")
+    try:
+        key = (path, original.st_dev, original.st_ino, original.st_size, original.st_mtime_ns,
+               original.st_ctime_ns, connection.execute("PRAGMA schema_version").fetchone(),
+               read_database_metadata(connection))
+        with _v3_validation_lock:
+            if _validated_v4 != key:
+                validate_private_v4_image(connection)
+                _validated_v4 = key
+        current = path.stat()
+        if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns) != key[1:6]:
+            raise DatabaseLifecycleError("The database changed while opening.")
+    finally:
+        connection.rollback()
+
+
+_validated_v4 = None
+
+
 def get_connection(db_path: Path, *, read_only: Literal[True]) -> sqlite3.Connection:
     """Keep the API's existing connection entry point restricted to reads."""
     if read_only is not True:
@@ -98,8 +124,11 @@ def get_connection(db_path: Path, *, read_only: Literal[True]) -> sqlite3.Connec
         raise HTTPException(503, "This database requires offline recovery or uses an unsupported schema.")
     connection = get_read_only_connection(db_path)
     try:
-        if schema_version(connection, application=True) == CATALOG_SCHEMA_VERSION:
+        version = schema_version(connection, application=True)
+        if version == CATALOG_SCHEMA_VERSION:
             _admit_v3(connection, db_path, identity)
+        elif version == PRIVATE_PROJECTION_SCHEMA_VERSION:
+            _admit_v4(connection, db_path, info)
     except DatabaseLifecycleError as error:
         connection.close()
         raise HTTPException(503, "This database requires offline recovery or uses an unsupported schema.") from error
@@ -132,9 +161,10 @@ def select_database() -> DatabaseSelection:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    global _validated_v3
+    global _validated_v3, _validated_v4
     with _v3_validation_lock:
         _validated_v3 = None
+        _validated_v4 = None
     previous_access = getattr(application.state, "local_access", None)
     previous_transactions = getattr(application.state, "database_transactions", None)
     previous_durable_executor = getattr(application.state, "durable_executor", None)
@@ -311,9 +341,11 @@ def list_portfolios(request: Request):
         context, identity = database_context(state)
         with closing(get_connection(state.database.path, read_only=True)) as connection:
             rows = connection.execute("SELECT id, name, currency FROM portfolios ORDER BY id").fetchall()
+            read_only_schema = schema_version(connection, application=True) == PRIVATE_PROJECTION_SCHEMA_VERSION
         executor = state.database_transactions
+        management_configured = executor.writes_configured and not read_only_schema
         availability = "unavailable"
-        if executor.writes_configured:
+        if management_configured:
             try:
                 executor.probe_portfolios(identity)
                 availability = "available"
@@ -336,7 +368,7 @@ def list_portfolios(request: Request):
             ))
     return PortfolioList(
         portfolios=supported, unsupported=unsupported, context=context,
-        generation=state.database_generation, management_configured=executor.writes_configured,
+        generation=state.database_generation, management_configured=management_configured,
         write_availability=availability, supported_currencies=list(BASE_CURRENCIES),
     )
 
@@ -369,8 +401,9 @@ def prepare_portfolio_mutation(request: Request, payload: PreparePortfolio):
     command = command_for(payload.target, payload.name, payload.currency)
     # A configured managed location is insufficient to issue tickets for an offline-only schema.
     try:
-        with closing(get_connection(state.database.path, read_only=True)):
-            pass
+        with closing(get_connection(state.database.path, read_only=True)) as connection:
+            if schema_version(connection, application=True) == PRIVATE_PROJECTION_SCHEMA_VERSION:
+                raise HTTPException(403, "Portfolio changes require a writable managed database.")
     except (OSError, sqlite3.Error) as error:
         raise HTTPException(503, "The managed portfolio database is unavailable.") from error
     return state.mutation_tickets.prepare((*session, identity), command)

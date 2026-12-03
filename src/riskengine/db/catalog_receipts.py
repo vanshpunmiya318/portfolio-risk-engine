@@ -12,7 +12,7 @@ from riskengine.db.application_transactions import (
 )
 from riskengine.db.application_writes import (
     BUSY_TIMEOUT_SECONDS, ApplicationWriteError, ApplicationWrites, _require_catalog_header,
-    _validate_catalog_database, v3_requires_recovery,
+    _validate_receipt_lookup, v3_requires_recovery,
 )
 from riskengine.db.catalog_commands import (
     CATALOG_DOMAIN, CATALOG_FINGERPRINT_VERSION, CATALOG_KIND, MAX_CATALOG_ID, InstrumentCreate,
@@ -167,14 +167,14 @@ class CatalogExecutor:
             with database_ownership(path):
                 if self._writes._identity(path) != self._file_identity:
                     raise TransactionError("stale_context", "lookup", "unknown")
-                _require_catalog_header(path)
+                _require_catalog_header(path, read_only=True)
                 if v3_requires_recovery(path):
                     raise TransactionError("recovery_required", "lookup", "unknown")
                 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=BUSY_TIMEOUT_SECONDS)) as db:
                     if self._writes._identity(path) != self._file_identity:
                         raise TransactionError("stale_context", "lookup", "unknown")
                     db.execute("BEGIN")
-                    _validate_catalog_database(db)
+                    _validate_receipt_lookup(db, catalog=True)
                     self._require_scope(lambda sql, args: tuple(db.execute(sql, args)), binding, "lookup")
                     row = db.execute(
                         "SELECT instrument_id FROM instrument_catalog_receipts WHERE write_epoch = ? AND operation_id = ?",

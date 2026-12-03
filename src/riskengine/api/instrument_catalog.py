@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from riskengine.api.catalog_creation import REVISION_HEADER, catalog_revision
 from riskengine.db.instruments import get_catalog_record, search_catalog
-from riskengine.db.lifecycle import CATALOG_SCHEMA_VERSION, DatabaseLifecycleError, schema_version, validate_structure
+from riskengine.db.lifecycle import CATALOG_READ_VERSIONS, DatabaseLifecycleError, schema_version, validate_structure
 from riskengine.db.maintenance_lock import sidecars
 
 
@@ -139,7 +139,7 @@ def catalog_snapshot(request):
         raise CatalogFailure(503, "unsupported_database")
     with closing(get_connection(path, read_only=True)) as connection:
         connection.execute("BEGIN")
-        v3 = schema_version(connection, application=True) == CATALOG_SCHEMA_VERSION
+        v3 = schema_version(connection, application=True) in CATALOG_READ_VERSIONS
         if not v3:
             validate_structure(connection)
         if database_context(state) != (context, identity):

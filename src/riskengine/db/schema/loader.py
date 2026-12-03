@@ -2,6 +2,7 @@ from pathlib import Path
 
 
 CATALOG_SCHEMA_VERSION = 3
+PRIVATE_PROJECTION_SCHEMA_VERSION = 4
 
 
 def _schema_files(*filenames: str) -> tuple[str, ...]:
@@ -18,6 +19,23 @@ def v3_catalog_statements() -> tuple[str, ...]:
     """Reference catalog DDL, with the rebuilt parent first."""
     return _schema_files("instruments_v3.sql", "instrument_listings.sql",
                          "instrument_provider_mappings.sql", "instrument_catalog_receipts.sql")
+
+
+def private_v4_projection_statements() -> tuple[str, ...]:
+    """Single statements for the private image transaction."""
+    return _schema_files(
+        "corporate_action_projection_versions.sql",
+        "corporate_action_legacy_projection_index.sql",
+        "corporate_action_legacy_members.sql",
+        "corporate_action_projection_heads.sql",
+        "corporate_action_active_bindings.sql",
+    )
+
+
+def private_v4_schema_sql() -> str:
+    """Reference DDL only. Public schema loading still excludes V4."""
+    return "\n".join((schema_sql(CATALOG_SCHEMA_VERSION), *private_v4_projection_statements(),
+                      f"PRAGMA user_version = {PRIVATE_PROJECTION_SCHEMA_VERSION};"))
 
 
 def schema_sql(version: int = 0) -> str:

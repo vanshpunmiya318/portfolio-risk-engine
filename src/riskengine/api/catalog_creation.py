@@ -18,7 +18,10 @@ from riskengine.db.application_transactions import Outcome, TransactionError
 from riskengine.db.application_writes import ApplicationWriteError, v3_requires_recovery
 from riskengine.db.catalog_commands import InstrumentCreate
 from riskengine.db.catalog_receipts import CatalogBinding, CatalogBindingMismatch, CatalogExecutor
-from riskengine.db.lifecycle import CATALOG_SCHEMA_VERSION, DatabaseMetadata, RECEIPT_SCHEMA_VERSION
+from riskengine.db.lifecycle import (
+    CATALOG_READ_VERSIONS, CATALOG_SCHEMA_VERSION, DatabaseMetadata, PRIVATE_PROJECTION_SCHEMA_VERSION,
+    RECEIPT_SCHEMA_VERSION,
+)
 from riskengine.db.maintenance_lock import exists, pending_path
 
 
@@ -246,9 +249,10 @@ def _availability(request, response):
         writes = state.catalog_writes
         if _has_marker(state):
             reason, guidance = "maintenance_required", "Inspect and resolve pending offline maintenance."
-        elif version == CATALOG_SCHEMA_VERSION and v3_requires_recovery(path):
+        elif version in CATALOG_READ_VERSIONS and v3_requires_recovery(path):
             reason, guidance = "recovery_required", "Resolve the database journal state offline."
-        elif not isinstance(state.local_access, LocalAccess) or state.database.mode in ("historical", "demo"):
+        elif (version == PRIVATE_PROJECTION_SCHEMA_VERSION or not isinstance(state.local_access, LocalAccess)
+              or state.database.mode in ("historical", "demo")):
             reason, guidance = "read_only", None
         elif writes.managed is None:
             reason, guidance = "ineligible_target", "Select an eligible writable managed database."

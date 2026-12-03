@@ -47,7 +47,7 @@ def test_v3_creation_cli(tmp_path, monkeypatch, capsys, selection):
         fresh = lifecycle.read_database_metadata(db)
         assert fresh.database_id != metadata.database_id
         assert fresh.active_write_epoch not in (fresh.database_id, metadata.active_write_epoch)
-    for unsupported in (1, 4, True, 3.0):
+    for unsupported in (1, 5, True, 3.0):
         with pytest.raises(lifecycle.DatabaseLifecycleError, match="version 2 or 3"):
             lifecycle.create_database(tmp_path / "invalid", schema=unsupported)
     assert not (tmp_path / "invalid").exists()
@@ -397,7 +397,8 @@ def test_persistent_backup_contention_does_not_publish(source, tmp_path, monkeyp
     ("CREATE INDEX extra ON portfolios(currency)", "Incompatible database schema"),
     ("PRAGMA user_version=1; CREATE TRIGGER extra AFTER INSERT ON portfolios BEGIN SELECT 1; END", "Incompatible"),
     ("PRAGMA user_version=3", "Incompatible database schema"),
-    ("PRAGMA user_version=4", "Unsupported schema version"),
+    ("PRAGMA user_version=4", "Incompatible private V4 schema"),
+    ("PRAGMA user_version=5", "Unsupported schema version"),
     ("INSERT INTO cash_flows VALUES (1, 999, '2024-01-02', 'DEPOSIT', 1, 'USD', 'test')", "foreign-key"),
 ])
 def test_reject_bad_schema_or_integrity(source, tmp_path, sql, match):
