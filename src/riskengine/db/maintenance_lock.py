@@ -7,7 +7,8 @@ import sqlite3
 
 from riskengine.db.application_writes import ApplicationWriteError, ApplicationWrites, _closing
 from riskengine.db.lifecycle import (
-    DATABASE_NAME, DatabaseLifecycleError, _database_files, _provisioning_file, managed_database_path,
+    DATABASE_NAME, DatabaseLifecycleError, _database_files, _DestinationExistsError,
+    _provisioning_file, managed_database_path,
 )
 
 
@@ -61,9 +62,15 @@ def _location_ownership(
         raise MaintenanceError("Database ownership requires a canonical directory.")
     lock = database.with_name(".portfolio-access.lock")
     if not exists(lock):
-        with _provisioning_file(lock) as temporary:
-            with _closing(sqlite3.connect(temporary, isolation_level=None)) as initializer:
-                initializer.execute(f"PRAGMA application_id={LOCK_APPLICATION_ID}")
+        try:
+            with _provisioning_file(lock) as temporary:
+                with _closing(sqlite3.connect(temporary, isolation_level=None)) as initializer:
+                    initializer.execute(f"PRAGMA application_id={LOCK_APPLICATION_ID}")
+        except _DestinationExistsError as error:
+            # A cooperating caller may have published the lock first. Validate
+            # and acquire that file below. Preserve any provisioning cleanup error.
+            if getattr(error, "__notes__", ()) or not exists(lock):
+                raise
     identity = ApplicationWrites._identity(lock)
     if not lock.stat().st_size or sidecars(lock):
         raise MaintenanceError("Unsafe database ownership file. Keep it in place and inspect it offline.")

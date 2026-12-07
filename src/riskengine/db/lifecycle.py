@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from riskengine.db.connection import get_connection
 from riskengine.db.schema.loader import (
-    CATALOG_SCHEMA_VERSION, PRIVATE_PROJECTION_SCHEMA_VERSION, create_schema,
+    CATALOG_SCHEMA_VERSION, PRIVATE_EVIDENCE_SCHEMA_VERSION, PRIVATE_PROJECTION_SCHEMA_VERSION, create_schema,
     schema_sql, v2_schema_statements, v3_catalog_statements,
 )
 
@@ -35,6 +35,7 @@ FINANCIAL_RECEIPT_VERSIONS = (RECEIPT_SCHEMA_VERSION, CATALOG_SCHEMA_VERSION)
 RECEIPT_READ_VERSIONS = (*FINANCIAL_RECEIPT_VERSIONS, PRIVATE_PROJECTION_SCHEMA_VERSION)
 CATALOG_READ_VERSIONS = (CATALOG_SCHEMA_VERSION, PRIVATE_PROJECTION_SCHEMA_VERSION)
 APPLICATION_SCHEMA_VERSIONS = (0, SCHEMA_VERSION, *RECEIPT_READ_VERSIONS)
+MANAGED_TARGET_VERSIONS = (*RECEIPT_READ_VERSIONS, PRIVATE_EVIDENCE_SCHEMA_VERSION)
 DATABASE_NAME = "portfolio.db"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 SIDECARS = ("-journal", "-wal", "-shm")
@@ -318,14 +319,20 @@ def _verify_new_catalog(staged: sqlite3.Connection) -> None:
 
 def validate_offline_image(connection: sqlite3.Connection) -> int:
     """Lifecycle admission is separate from the application's supported versions."""
-    if connection.execute("PRAGMA user_version").fetchone() == (CATALOG_SCHEMA_VERSION,):
+    version, = connection.execute("PRAGMA user_version").fetchone()
+    if version == CATALOG_SCHEMA_VERSION:
         validate_v3_image(connection)
         return CATALOG_SCHEMA_VERSION
-    if connection.execute("PRAGMA user_version").fetchone() == (PRIVATE_PROJECTION_SCHEMA_VERSION,):
+    if version == PRIVATE_PROJECTION_SCHEMA_VERSION:
         from riskengine.db.private_v4 import validate_private_v4_image
 
         validate_private_v4_image(connection)
         return PRIVATE_PROJECTION_SCHEMA_VERSION
+    if version == PRIVATE_EVIDENCE_SCHEMA_VERSION:
+        from riskengine.db.private_v5 import validate_private_v5_image
+
+        validate_private_v5_image(connection)
+        return PRIVATE_EVIDENCE_SCHEMA_VERSION
     return _validate(connection)
 
 
@@ -337,15 +344,23 @@ def _verify_offline_rows(source: sqlite3.Connection, target: sqlite3.Connection,
         del keys["database_metadata"]
     elif metadata_changed:
         del keys["database_metadata"]
-    if version in CATALOG_READ_VERSIONS:
+    include_origin = version in (*CATALOG_READ_VERSIONS, PRIVATE_EVIDENCE_SCHEMA_VERSION)
+    if include_origin:
         keys.update(instrument_listings="instrument_id", instrument_provider_mappings="instrument_id, provider",
                     instrument_catalog_receipts="write_epoch, operation_id")
-    if version == PRIVATE_PROJECTION_SCHEMA_VERSION:
+    if version in (PRIVATE_PROJECTION_SCHEMA_VERSION, PRIVATE_EVIDENCE_SCHEMA_VERSION):
         keys.update(corporate_action_projection_versions="projection_id",
                     corporate_action_legacy_members="projection_id, ex_date, action_type",
                     corporate_action_projection_heads="instrument_id",
                     corporate_action_active_bindings="action_id")
-    include_origin = version in CATALOG_READ_VERSIONS
+    if version == PRIVATE_EVIDENCE_SCHEMA_VERSION:
+        keys.update(
+            evidence_contract_versions="contract_id", evidence_listing_versions="listing_id",
+            evidence_mapping_versions="mapping_id", evidence_event_versions="mapping_id, event_key, event_version",
+            evidence_observations="observation_id",
+            evidence_observation_events="observation_id, event_key, event_version",
+            evidence_intake_receipts="revision",
+        )
     for table, order in keys.items():
         if any(before != after for before, after in zip_longest(
                 _preserved_values(source, table, order, catalog_origin=include_origin),
@@ -354,15 +369,22 @@ def _verify_offline_rows(source: sqlite3.Connection, target: sqlite3.Connection,
 
 
 def _epoch_in_receipts(connection: sqlite3.Connection, version: int, epoch: bytes) -> bool:
-    tables = ("operation_receipts", "instrument_catalog_receipts") if version in CATALOG_READ_VERSIONS else ("operation_receipts",)
+    tables = ("operation_receipts",)
+    if version in (*CATALOG_READ_VERSIONS, PRIVATE_EVIDENCE_SCHEMA_VERSION):
+        tables += ("instrument_catalog_receipts",)
+    if version == PRIVATE_EVIDENCE_SCHEMA_VERSION:
+        tables += ("evidence_intake_receipts",)
     return any(connection.execute(f"SELECT 1 FROM {table} WHERE write_epoch=? LIMIT 1", (epoch,)).fetchone()
                for table in tables)
 
 
-def _fresh_epoch(connection: sqlite3.Connection, version: int, database_id: bytes, *excluded: bytes | None) -> bytes:
+def _fresh_epoch(connection: sqlite3.Connection, version: int, database_id: bytes, *excluded: bytes | None,
+                 displaced: sqlite3.Connection | None = None) -> bytes:
     while True:
         epoch = uuid4().bytes
-        if any(epoch) and epoch != database_id and epoch not in excluded and not _epoch_in_receipts(connection, version, epoch):
+        if (any(epoch) and epoch != database_id and epoch not in excluded
+                and not _epoch_in_receipts(connection, version, epoch)
+                and (displaced is None or not _epoch_in_receipts(displaced, version, epoch))):
             return epoch
 
 
@@ -425,10 +447,15 @@ def _read_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
     identity = _source_identity(path)
     with path.open("rb") as image:
         header = image.read(64)
-    if int.from_bytes(header[60:64], "big") == PRIVATE_PROJECTION_SCHEMA_VERSION:
+    version = int.from_bytes(header[60:64], "big")
+    if version == PRIVATE_PROJECTION_SCHEMA_VERSION:
         from riskengine.db.private_v4 import _check_standalone_source
 
         _check_standalone_source(path)
+    if version == PRIVATE_EVIDENCE_SCHEMA_VERSION and (
+        header[18:20] != b"\x01\x01" or any(os.path.lexists(p) for p in tuple(_database_files(path))[1:])
+    ):
+        raise DatabaseLifecycleError("Expected a standalone V5 database without SQLite sidecars.")
     with closing(get_connection(path, read_only=True)) as connection:
         if _source_identity(path) != identity:
             raise DatabaseLifecycleError("Source database changed while opening. Retry with a stable SQLite backup or export.")
@@ -442,11 +469,16 @@ def inspect_database(path: Path) -> int:
         return validate_offline_image(connection)
 
 
+class _DestinationExistsError(DatabaseLifecycleError):
+    """The destination itself appeared before no-overwrite publication."""
+
+
 def _check_destination(destination: Path) -> None:
     for path in _database_files(destination):
         # Includes dangling symlinks, reparse points and hard links.
         if os.path.lexists(path):
-            raise DatabaseLifecycleError(f"Destination or SQLite sidecar already exists: {path}. Choose a new data root.")
+            error = _DestinationExistsError if path == destination else DatabaseLifecycleError
+            raise error(f"Destination or SQLite sidecar already exists: {path}. Choose a new data root.")
 
 
 def _publish(temporary: Path, destination: Path) -> None:
@@ -474,7 +506,7 @@ def _provisioning_file(destination: Path) -> Iterator[Path]:
         try:
             _publish(temporary, destination)
         except FileExistsError as error:
-            raise DatabaseLifecycleError("Another operation created the destination. Choose a new data root.") from error
+            raise _DestinationExistsError("Another operation created the destination. Choose a new data root.") from error
     except BaseException as error:
         primary_error = error
         raise
@@ -499,7 +531,9 @@ def _finalize_database(path: Path, target_version: int, *, rotate_identity: bool
         # a standalone file with no dependency on temporary SQLite sidecars.
         if connection.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
             raise DatabaseLifecycleError("Could not finalize the database as a standalone file.")
-        version = validate_offline_image(connection)
+        with connection:
+            connection.execute("BEGIN")
+            version = validate_offline_image(connection)
         if version in (0, SCHEMA_VERSION):
             _prepare_v2_staged_image(connection)
             if target_version == RECEIPT_SCHEMA_VERSION:
@@ -523,17 +557,27 @@ def _finalize_database(path: Path, target_version: int, *, rotate_identity: bool
 
 
 def _check_target_version(version: int) -> None:
-    if type(version) is not int or version not in RECEIPT_READ_VERSIONS:
-        raise DatabaseLifecycleError("Choose managed schema version 2 or 3, or explicitly choose version 4.")
+    if type(version) is not int or version not in MANAGED_TARGET_VERSIONS:
+        raise DatabaseLifecycleError("Choose managed schema version 2 or 3, or explicitly choose version 4 or 5.")
 
 
 def _stage_v4_copy(source: Path | None, destination: Path) -> None:
     from riskengine.db.private_v4 import private_v4_image
 
-    with private_v4_image(source, scratch_root=destination.parent) as image:
-        with image.open("rb") as original, destination.open("wb") as target:
-            shutil.copyfileobj(original, target)
+    _copy_private_image(private_v4_image, source, destination)
+
+
+def _stage_v5_copy(source: Path | None, destination: Path) -> None:
+    from riskengine.db.private_v5 import private_v5_image
+
+    _copy_private_image(private_v5_image, source, destination)
+
+
+def _copy_private_image(build_image, source: Path | None, destination: Path) -> None:
+    with build_image(source, scratch_root=destination.parent) as image:
+        shutil.copyfile(image, destination)
     with closing(get_connection(destination, read_only=True)) as staged:
+        staged.execute("BEGIN")
         validate_offline_image(staged)
 
 
@@ -541,7 +585,9 @@ def create_database(data_root: Path | None = None, *, schema: int = DEFAULT_CREA
     _check_target_version(schema)
     destination = managed_database_path(data_root)
     with _provisioning_file(destination) as temporary:
-        if schema == PRIVATE_PROJECTION_SCHEMA_VERSION:
+        if schema == PRIVATE_EVIDENCE_SCHEMA_VERSION:
+            _stage_v5_copy(None, temporary)
+        elif schema == PRIVATE_PROJECTION_SCHEMA_VERSION:
             _stage_v4_copy(None, temporary)
         elif schema == RECEIPT_SCHEMA_VERSION:
             create_schema(temporary)
@@ -580,6 +626,10 @@ def adopt_database(source: Path, data_root: Path | None = None, *, schema: int =
     _check_destination(destination)
     with _read_snapshot(Path(source)) as source_connection:
         version = validate_offline_image(source_connection)
+        if version == PRIVATE_EVIDENCE_SCHEMA_VERSION and schema != PRIVATE_EVIDENCE_SCHEMA_VERSION:
+            raise DatabaseLifecycleError("Adopting a V5 source requires explicit schema version 5.")
+        if schema == PRIVATE_EVIDENCE_SCHEMA_VERSION and version != PRIVATE_EVIDENCE_SCHEMA_VERSION:
+            raise DatabaseLifecycleError("Adoption as V5 requires a V5 source. Use explicit managed migration for V4.")
         if version == PRIVATE_PROJECTION_SCHEMA_VERSION and schema != PRIVATE_PROJECTION_SCHEMA_VERSION:
             raise DatabaseLifecycleError("Adopting a V4 source requires explicit schema version 4.")
         if version == CATALOG_SCHEMA_VERSION and schema == RECEIPT_SCHEMA_VERSION:
@@ -592,7 +642,12 @@ def adopt_database(source: Path, data_root: Path | None = None, *, schema: int =
                 _stage_v4_copy(temporary, temporary)
             _finalize_database(temporary, schema)
             with closing(get_connection(temporary, read_only=True)) as target:
+                target.execute("BEGIN")
                 _verify_offline_rows(source_connection, target, version, metadata_changed=True)
+                if version == PRIVATE_EVIDENCE_SCHEMA_VERSION and (
+                    source_connection.execute("PRAGMA encoding").fetchone() != target.execute("PRAGMA encoding").fetchone()
+                ):
+                    raise DatabaseLifecycleError("V5 adoption did not preserve the source encoding.")
                 if version not in CATALOG_READ_VERSIONS and schema in CATALOG_READ_VERSIONS:
                     _verify_new_catalog(target)
     return destination
@@ -612,7 +667,7 @@ def main() -> int:
     inspect = commands.add_parser("inspect", help="Verify compatibility and show the schema version.")
     for command, default_version in ((create, DEFAULT_CREATE_SCHEMA_VERSION), (adopt, DEFAULT_ADOPT_SCHEMA_VERSION)):
         command.add_argument("--data-root", type=Path, help="Use an alternate absolute local data directory.")
-        command.add_argument("--schema-version", type=int, choices=RECEIPT_READ_VERSIONS, default=default_version)
+        command.add_argument("--schema-version", type=int, choices=MANAGED_TARGET_VERSIONS, default=default_version)
     for command in (adopt, inspect):
         command.add_argument("database", type=Path)
     args = parser.parse_args()
@@ -626,7 +681,10 @@ def main() -> int:
                 else adopt_database(args.database, args.data_root, schema=args.schema_version)
             )
             _print_cli(f"Managed database (schema version {args.schema_version}): {path}", sys.stdout)
-            _print_cli("Set RISKENGINE_DB to this path and clear RISKENGINE_DEMO before starting the application.", sys.stdout)
+            if args.schema_version == PRIVATE_EVIDENCE_SCHEMA_VERSION:
+                _print_cli("V5 is available for offline maintenance only.", sys.stdout)
+            else:
+                _print_cli("Set RISKENGINE_DB to this path and clear RISKENGINE_DEMO before starting the application.", sys.stdout)
     except (DatabaseLifecycleError, OSError, RuntimeError, sqlite3.Error) as error:
         _print_cli(f"Database setup failed: {error}", sys.stderr)
         for note in getattr(error, "__notes__", ()):

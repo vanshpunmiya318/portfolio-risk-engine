@@ -415,7 +415,7 @@ def test_legacy_read_only_transport(image, monkeypatch):
     assert counts(image) == (0, 0, 0)
 
 
-def test_cold_ownership_initialization_failure_is_controlled(image, monkeypatch):
+def test_cold_ownership_initialization_race_replays_one_commit(image, monkeypatch):
     # Bypass only startup ownership to exercise truly cold requests through the production router.
     monkeypatch.setattr(main, "application_database_ownership", lambda _: nullcontext())
     publish = lifecycle._publish
@@ -432,9 +432,8 @@ def test_cold_ownership_initialization_failure_is_controlled(image, monkeypatch)
         binding = available(port, cookie)
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses = list(pool.map(lambda _: create(port, cookie, payload(binding)), (1, 2)))
-        accepted, failed = sorted(responses, key=lambda result: result[0])
-        ack(accepted, 1, 1)
-        error(failed, 503, "storage_unavailable", "not_started")
+        for response in responses:
+            ack(response, 1, 1)
         ack(status(port, cookie, binding), 1, 1)
     assert counts(image) == (1, 1, 1)
 

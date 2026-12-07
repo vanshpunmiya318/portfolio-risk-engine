@@ -3,6 +3,7 @@ from pathlib import Path
 
 CATALOG_SCHEMA_VERSION = 3
 PRIVATE_PROJECTION_SCHEMA_VERSION = 4
+PRIVATE_EVIDENCE_SCHEMA_VERSION = 5
 
 
 def _schema_files(*filenames: str) -> tuple[str, ...]:
