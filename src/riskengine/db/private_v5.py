@@ -45,17 +45,22 @@ def validate_private_v5_image(connection: sqlite3.Connection) -> int:
             reference.executescript(private_v5_schema_sql())
             if lifecycle._schema_objects(connection) != lifecycle._schema_objects(reference):
                 raise lifecycle.DatabaseLifecycleError("Incompatible private V5 schema.")
-        metadata = lifecycle.read_database_metadata(connection)
-        lifecycle._validate_integrity(connection)
-        lifecycle._validate_v3_catalog(connection)
-        _validate_legacy_projections(connection)
-        return validate_evidence(connection, metadata.active_write_epoch)
+        return _validate_v5_substrate(connection)[1]
     except (sqlite3.Error, UnicodeError):
         raise lifecycle.DatabaseLifecycleError("Private V5 image could not be read or validated.") from None
     except ValueError as error:
         if isinstance(error, lifecycle.DatabaseLifecycleError):
             raise
         raise lifecycle.DatabaseLifecycleError(f"Invalid private V5 evidence: {error}") from None
+
+
+def _validate_v5_substrate(connection):
+    """Validate inherited state after the caller checks the exact schema and namespace."""
+    metadata = lifecycle.read_database_metadata(connection)
+    lifecycle._validate_integrity(connection)
+    lifecycle._validate_v3_catalog(connection)
+    _validate_legacy_projections(connection)
+    return metadata, validate_evidence(connection, metadata.active_write_epoch)
 
 
 def _check_source(source: Path) -> tuple[int, int]:
